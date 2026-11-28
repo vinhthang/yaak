@@ -8,9 +8,9 @@ use std::sync::Arc;
 use yaak::send::{SendHttpRequestWithPluginsParams, send_http_request_with_plugins};
 use yaak_crypto::manager::EncryptionManager;
 use yaak_http::manager::HttpConnectionManager;
-use yaak_mcp::{HostResult, McpHost, WorkspaceInfo};
+use yaak_mcp::{EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WorkspaceInfo};
 use yaak_models::blob_manager::BlobManager;
-use yaak_models::models::{Folder, HttpRequest, HttpResponse};
+use yaak_models::models::{Environment, Folder, HttpRequest};
 use yaak_models::query_manager::QueryManager;
 use yaak_models::util::UpdateSource;
 use yaak_plugins::events::{PluginContext, ShowToastRequest};
@@ -131,6 +131,46 @@ impl McpHost for CliMcpHost {
             .map(|e| e.id))
     }
 
+    fn list_environments(&self, workspace_id: &str) -> HostResult<Vec<EnvironmentSummary>> {
+        let mut environments = self
+            .query_manager
+            .with_tx(|tx| {
+                tx.ensure_base_environment(workspace_id)?;
+                tx.list_environments(workspace_id)
+            })
+            .map_err(|e| format!("Failed to list environments: {e}"))?;
+        environments.retain(|e| matches!(e.parent_model.as_str(), "workspace" | "environment"));
+        environments.sort_by(|a, b| {
+            let a_is_base = a.parent_model == "workspace";
+            let b_is_base = b.parent_model == "workspace";
+            b_is_base
+                .cmp(&a_is_base)
+                .then_with(|| a.sort_priority.total_cmp(&b.sort_priority))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(environments
+            .into_iter()
+            .map(|e| EnvironmentSummary {
+                is_base: e.parent_model == "workspace",
+                id: e.id,
+                workspace_id: e.workspace_id,
+                name: e.name,
+                parent_model: e.parent_model,
+                parent_id: e.parent_id,
+                color: e.color,
+                variable_names: e.variables.into_iter().map(|v| v.name).collect(),
+            })
+            .collect())
+    }
+
+    fn get_environment(&self, workspace_id: &str, environment_id: &str) -> HostResult<Environment> {
+        self.query_manager
+            .connect()
+            .get_environment_for_workspace(workspace_id, environment_id)
+            .map_err(|e| e.to_string())
+    }
+
     fn list_http_requests(&self, workspace_id: &str) -> HostResult<Vec<HttpRequest>> {
         self.query_manager.connect().list_http_requests(workspace_id).map_err(|e| e.to_string())
     }
@@ -155,6 +195,27 @@ impl McpHost for CliMcpHost {
         self.query_manager.connect().list_folders(workspace_id).map_err(|e| e.to_string())
     }
 
+    fn list_folder_http_requests_recursive(
+        &self,
+        workspace_id: &str,
+        folder_id: &str,
+    ) -> HostResult<Vec<HttpRequest>> {
+        let db = self.query_manager.connect();
+        let folder = db
+            .get_folder(folder_id)
+            .map_err(|_| format!("Folder with ID {folder_id} not found"))?;
+        if folder.workspace_id != workspace_id {
+            return Err(format!("Folder {folder_id} does not belong to workspace {workspace_id}"));
+        }
+        let mut requests = db
+            .list_http_requests_for_folder_recursive(folder_id)
+            .map_err(|e| format!("Failed to list folder HTTP requests: {e}"))?;
+        requests.sort_by(|a, b| {
+            a.sort_priority.total_cmp(&b.sort_priority).then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(requests)
+    }
+
     fn upsert_folder(&self, folder: &Folder) -> HostResult<Folder> {
         self.query_manager
             .with_tx(|tx| tx.upsert_folder(folder, &UpdateSource::Sync))
@@ -172,7 +233,7 @@ impl McpHost for CliMcpHost {
         workspace_id: &str,
         request: HttpRequest,
         environment_id: Option<String>,
-    ) -> HostResult<HttpResponse> {
+    ) -> HostResult<SentHttpResponse> {
         let environment_id = match environment_id {
             Some(environment_id) => {
                 if request.workspace_id != workspace_id {
@@ -230,7 +291,57 @@ impl McpHost for CliMcpHost {
         })
         .await
         .map_err(|e| e.to_string())?;
-        Ok(result.response)
+        let store = yaak::response_body::FileResponseBodyStore::new(&self.query_manager);
+        let body = yaak::response_body::sent_response_bytes(
+            &store,
+            &result.response.id,
+            result.response_body,
+        );
+        Ok(SentHttpResponse { response: result.response, body })
+    }
+
+    fn get_http_response(&self, workspace_id: &str, id: &str) -> HostResult<SentHttpResponse> {
+        let db = self.query_manager.connect();
+        let response = if let Ok(resp) = db.get_http_response(id) {
+            if resp.workspace_id != workspace_id {
+                return Err(format!(
+                    "HTTP response {id} does not belong to workspace {workspace_id}"
+                ));
+            }
+            resp
+        } else if let Ok(req) = db.get_http_request(id) {
+            if req.workspace_id != workspace_id {
+                return Err(format!(
+                    "HTTP request {id} does not belong to workspace {workspace_id}"
+                ));
+            }
+            db.list_http_responses_for_request(&req.id, Some(1))
+                .map_err(|e| format!("Failed to list HTTP responses: {e}"))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("HTTP request {} has no stored responses yet", req.id))?
+        } else if id.starts_with("gr_") {
+            return Err(format!(
+                "{id} is a gRPC request, and these tools only work with HTTP requests. Use the Yaak app or the `yaak response` CLI commands for it."
+            ));
+        } else if id.starts_with("wr_") {
+            return Err(format!(
+                "{id} is a WebSocket request, and these tools only work with HTTP requests. Use the Yaak app or the `yaak response` CLI commands for it."
+            ));
+        } else {
+            return Err(format!("No HTTP response or request with ID {id} found"));
+        };
+
+        let store = yaak::response_body::FileResponseBodyStore::new(&self.query_manager);
+        let body = if store.has_stored_body(&response.id).map_err(|e| e.to_string())? {
+            Some(
+                yaak::response_body::read_all_bytes(&store, &response.id)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        Ok(SentHttpResponse { response, body })
     }
 
     fn show_toast(&self, toast: ShowToastRequest) -> HostResult<()> {
@@ -478,13 +589,17 @@ mod tests {
                 "create_http_request",
                 "delete_folder",
                 "delete_http_request",
+                "get_environment",
                 "get_environment_id",
                 "get_folder",
                 "get_http_request",
+                "get_response_body",
                 "get_workspace_id",
+                "list_environments",
                 "list_folders",
                 "list_http_requests",
                 "list_workspaces",
+                "send_http_batch",
                 "send_http_request",
                 "show_toast",
                 "update_folder",
@@ -509,7 +624,75 @@ mod tests {
             .await;
         assert_eq!(response["status"], 200);
         assert!(response.get("bodyPath").is_none(), "{response}");
+        assert_eq!(response["body"], "ok");
         assert_eq!(fx.next_marker().await, "b");
+        fx.finish().await;
+    }
+
+    #[tokio::test]
+    async fn send_and_get_response_body_handle_text_and_binary_responses() {
+        let mut fx = Fixture::new(None).await;
+        let sent = fx.json("send_http_request", json!({ "id": fx.request_id })).await;
+        assert_eq!(sent["status"], 200);
+        assert_eq!(sent["body"], "ok");
+        assert!(sent.get("bodyPath").is_none(), "{sent}");
+        assert!(sent.get("bodyBinary").is_none(), "{sent}");
+        assert_eq!(fx.next_marker().await, "global");
+
+        let response_id = sent["id"].as_str().unwrap().to_string();
+        let by_req = fx.json("get_response_body", json!({ "id": fx.request_id })).await;
+        assert_eq!(by_req["id"], response_id);
+        assert_eq!(by_req["body"], "ok");
+        assert!(by_req.get("bodyPath").is_none(), "{by_req}");
+
+        let by_res =
+            fx.json("get_response_body", json!({ "id": response_id, "includeBase64": true })).await;
+        assert_eq!(by_res["body"], "ok");
+        assert_eq!(by_res["bodyBase64"], "b2s=");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bin_url = format!("http://{}/bin", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = socket.read(&mut req).await;
+            let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec();
+            resp.extend_from_slice(&[0xff, 0x00, 0xfe, 0x01]);
+            socket.write_all(&resp).await.unwrap();
+        });
+
+        let bin_req = fx
+            .json(
+                "create_http_request",
+                json!({ "name": "Binary", "url": bin_url, "workspaceId": fx.workspace_id }),
+            )
+            .await;
+        let bin_req_id = bin_req["id"].as_str().unwrap().to_string();
+        let bin_sent = fx.json("send_http_request", json!({ "id": bin_req_id })).await;
+        assert!(bin_sent.get("body").is_none(), "{bin_sent}");
+        assert_eq!(bin_sent["bodyBinary"], true);
+        assert_eq!(bin_sent["bodyByteLength"], 4);
+
+        let bin_fetched =
+            fx.json("get_response_body", json!({ "id": bin_req_id, "includeBase64": true })).await;
+        assert_eq!(bin_fetched["bodyBinary"], true);
+        assert_eq!(bin_fetched["bodyByteLength"], 4);
+        assert_eq!(bin_fetched["bodyBase64"], "/wD+AQ==");
+
+        let other_ws = fx
+            .query_manager
+            .with_tx(|db| {
+                db.upsert_workspace(
+                    &Workspace { name: "Foreign".into(), ..Default::default() },
+                    &UpdateSource::Background,
+                )
+            })
+            .unwrap();
+        let foreign_err = fx
+            .err("get_response_body", json!({ "id": response_id, "workspaceId": other_ws.id }))
+            .await;
+        assert!(foreign_err.contains("does not belong"), "{foreign_err}");
+
         fx.finish().await;
     }
 
@@ -599,6 +782,87 @@ mod tests {
 
         let fx = Fixture::new(None).await;
         assert_eq!(fx.ok("get_environment_id", json!({})).await, "No environment selected");
+        fx.finish().await;
+    }
+
+    #[tokio::test]
+    async fn environment_discovery_tools() {
+        let fx = Fixture::new(None).await;
+        // Seed a folder-scoped environment (must be excluded from list_environments / rejected by get_environment)
+        // and an encrypted variable on environment "a"
+        let (folder_env_id, foreign_env_id) = fx
+            .query_manager
+            .with_tx(|db| {
+                let source = &UpdateSource::Background;
+                let folder = db.upsert_folder(
+                    &Folder {
+                        workspace_id: fx.workspace_id.clone(),
+                        name: "Scoped".into(),
+                        ..Default::default()
+                    },
+                    source,
+                )?;
+                let folder_env = db.upsert_environment(
+                    &Environment {
+                        workspace_id: fx.workspace_id.clone(),
+                        name: "Folder Env".into(),
+                        parent_model: "folder".into(),
+                        parent_id: Some(folder.id.clone()),
+                        ..Default::default()
+                    },
+                    source,
+                )?;
+                let mut env_a = db.get_environment(&fx.environments[1])?;
+                env_a.variables.push(EnvironmentVariable {
+                    enabled: true,
+                    name: "api_secret".into(),
+                    value: "YENC_abc123cipher".into(),
+                    ..Default::default()
+                });
+                db.upsert_environment(&env_a, source)?;
+
+                let other_ws = db.upsert_workspace(
+                    &Workspace { name: "Foreign".into(), ..Default::default() },
+                    source,
+                )?;
+                let foreign_env = db.ensure_base_environment(&other_ws.id)?;
+                Ok::<_, yaak_models::error::Error>((folder_env.id, foreign_env.id))
+            })
+            .unwrap();
+
+        let listed = fx.json("list_environments", json!({ "workspaceId": fx.workspace_id })).await;
+        let envs = listed.as_array().unwrap();
+        assert_eq!(envs.len(), 3, "{listed}");
+        assert_eq!(envs[0]["id"], fx.environments[0]);
+        assert_eq!(envs[0]["isBase"], true);
+        assert_eq!(envs[0]["variableNames"], json!(["marker"]));
+        assert!(envs.iter().all(|e| e["id"] != folder_env_id), "{listed}");
+        assert_eq!(envs[1]["name"], "a");
+        assert_eq!(envs[1]["variableNames"], json!(["marker", "api_secret"]));
+        assert_eq!(envs[2]["name"], "b");
+
+        let env_a = fx
+            .json(
+                "get_environment",
+                json!({ "workspaceId": fx.workspace_id, "id": fx.environments[1] }),
+            )
+            .await;
+        assert_eq!(env_a["id"], fx.environments[1]);
+        assert_eq!(env_a["variables"][0]["name"], "marker");
+        assert_eq!(env_a["variables"][0]["value"], "a");
+        assert_eq!(env_a["variables"][1]["name"], "api_secret");
+        assert_eq!(env_a["variables"][1]["value"], "[ENCRYPTED]");
+
+        let folder_err = fx
+            .err("get_environment", json!({ "workspaceId": fx.workspace_id, "id": folder_env_id }))
+            .await;
+        assert!(folder_err.contains("not a workspace environment"), "{folder_err}");
+
+        let foreign_err = fx
+            .err("get_environment", json!({ "workspaceId": fx.workspace_id, "id": foreign_env_id }))
+            .await;
+        assert!(foreign_err.contains("does not belong to workspace"), "{foreign_err}");
+
         fx.finish().await;
     }
 
@@ -735,6 +999,258 @@ mod tests {
                 .await,
             "✓ Toast shown: \"Hello\""
         );
+        fx.finish().await;
+    }
+
+    #[tokio::test]
+    async fn send_http_batch_folder_fail_fast_parallel_and_validation() {
+        let fx = Fixture::new(Some("a")).await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_req = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut chunk = [0u8; 1024];
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&chunk[..n]);
+                    }
+                    let req_str = String::from_utf8_lossy(&req).to_string();
+                    let path = req_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let env_hdr = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("x-environment:"))
+                        .map(|l| l.split_once(':').unwrap().1.trim().to_string())
+                        .unwrap_or_default();
+                    hits_req.lock().await.push((path.clone(), env_hdr));
+                    let (status_line, body) = if path == "/fail" {
+                        ("HTTP/1.1 500 Internal Server Error", "boom")
+                    } else {
+                        ("HTTP/1.1 200 OK", "ok")
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (parent_id, rq1_id, rq2_id, rq3_id, foreign_rq_id, ws_id) = fx
+            .query_manager
+            .with_tx(|db| {
+                let source = &UpdateSource::Background;
+                let parent = db.upsert_folder(
+                    &Folder {
+                        workspace_id: fx.workspace_id.clone(),
+                        name: "Parent".into(),
+                        ..Default::default()
+                    },
+                    source,
+                )?;
+                let child = db.upsert_folder(
+                    &Folder {
+                        workspace_id: fx.workspace_id.clone(),
+                        name: "Child".into(),
+                        folder_id: Some(parent.id.clone()),
+                        ..Default::default()
+                    },
+                    source,
+                )?;
+                let mk_req = |name: &str, folder_id: &str, path: &str, sort: f64| HttpRequest {
+                    workspace_id: fx.workspace_id.clone(),
+                    folder_id: Some(folder_id.to_string()),
+                    name: name.into(),
+                    method: "GET".into(),
+                    url: format!("{base_url}{path}"),
+                    sort_priority: sort,
+                    headers: vec![HttpRequestHeader {
+                        enabled: true,
+                        name: "X-Environment".into(),
+                        value: "${[ marker ]}".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                // Intentionally insert rq3 before rq2/rq1 so sort_priority determines order.
+                let r3 =
+                    db.upsert_http_request(&mk_req("Step 3", &child.id, "/step3", 20.0), source)?;
+                let r1 =
+                    db.upsert_http_request(&mk_req("Step 1", &parent.id, "/step1", -10.0), source)?;
+                let r2 =
+                    db.upsert_http_request(&mk_req("Step 2", &child.id, "/fail", 5.0), source)?;
+
+                let foreign_ws = db.upsert_workspace(
+                    &Workspace { name: "Foreign".into(), ..Default::default() },
+                    source,
+                )?;
+                let foreign_rq = db.upsert_http_request(
+                    &HttpRequest {
+                        workspace_id: foreign_ws.id,
+                        name: "Foreign".into(),
+                        url: format!("{base_url}/foreign"),
+                        ..Default::default()
+                    },
+                    source,
+                )?;
+                let ws_req = db.upsert_websocket_request(
+                    &yaak_models::models::WebsocketRequest {
+                        workspace_id: fx.workspace_id.clone(),
+                        name: "WS".into(),
+                        ..Default::default()
+                    },
+                    source,
+                )?;
+                Ok::<_, yaak_models::error::Error>((
+                    parent.id,
+                    r1.id,
+                    r2.id,
+                    r3.id,
+                    foreign_rq.id,
+                    ws_req.id,
+                ))
+            })
+            .unwrap();
+
+        // 1. Recursive folder batch without failFast, overriding environment to "b"
+        let res = fx
+            .json(
+                "send_http_batch",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "folderId": parent_id,
+                    "environmentId": fx.environments[2],
+                }),
+            )
+            .await;
+        assert_eq!(res["total"], 3);
+        assert_eq!(res["succeeded"], 2);
+        assert_eq!(res["failed"], 1);
+        assert_eq!(res["stoppedEarly"], false);
+        assert_eq!(res["results"][0]["requestId"], rq1_id);
+        assert_eq!(res["results"][0]["ok"], true);
+        assert_eq!(res["results"][0]["response"]["body"], "ok");
+        assert_eq!(res["results"][1]["requestId"], rq2_id);
+        assert_eq!(res["results"][1]["ok"], false);
+        assert_eq!(res["results"][1]["response"]["status"], 500);
+        assert_eq!(res["results"][1]["response"]["body"], "boom");
+        assert_eq!(res["results"][2]["requestId"], rq3_id);
+        assert_eq!(res["results"][2]["ok"], true);
+        {
+            let recorded = hits.lock().await;
+            assert_eq!(
+                *recorded,
+                vec![
+                    ("/step1".to_string(), "b".to_string()),
+                    ("/fail".to_string(), "b".to_string()),
+                    ("/step3".to_string(), "b".to_string()),
+                ]
+            );
+        }
+        hits.lock().await.clear();
+
+        // 2. Sequential failFast stops right after /fail without invoking /step3
+        let ff = fx
+            .json(
+                "send_http_batch",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "folderId": parent_id,
+                    "failFast": true,
+                }),
+            )
+            .await;
+        assert_eq!(ff["total"], 3);
+        assert_eq!(ff["succeeded"], 1);
+        assert_eq!(ff["failed"], 1);
+        assert_eq!(ff["stoppedEarly"], true);
+        assert_eq!(ff["results"].as_array().unwrap().len(), 2);
+        {
+            let recorded = hits.lock().await;
+            assert_eq!(
+                *recorded,
+                vec![
+                    ("/step1".to_string(), "a".to_string()),
+                    ("/fail".to_string(), "a".to_string()),
+                ]
+            );
+        }
+        hits.lock().await.clear();
+
+        // 3. Parallel explicit requestIds
+        let par = fx
+            .json(
+                "send_http_batch",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "requestIds": [rq1_id, rq3_id],
+                    "parallel": true,
+                }),
+            )
+            .await;
+        assert_eq!(par["total"], 2);
+        assert_eq!(par["succeeded"], 2);
+        assert_eq!(par["failed"], 0);
+        assert_eq!(par["stoppedEarly"], false);
+        assert_eq!(par["results"][0]["requestId"], rq1_id);
+        assert_eq!(par["results"][1]["requestId"], rq3_id);
+        assert_eq!(hits.lock().await.len(), 2);
+        hits.lock().await.clear();
+
+        // 4. Validation errors must fail before sending anything
+        let both_err = fx
+            .err(
+                "send_http_batch",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "folderId": parent_id,
+                    "requestIds": [rq1_id],
+                }),
+            )
+            .await;
+        assert!(both_err.contains("mutually exclusive"), "{both_err}");
+
+        let empty_err = fx
+            .err("send_http_batch", json!({ "workspaceId": fx.workspace_id, "requestIds": [] }))
+            .await;
+        assert!(empty_err.contains("empty"), "{empty_err}");
+
+        let foreign_err = fx
+            .err(
+                "send_http_batch",
+                json!({ "workspaceId": fx.workspace_id, "requestIds": [foreign_rq_id] }),
+            )
+            .await;
+        assert!(foreign_err.contains("does not belong"), "{foreign_err}");
+
+        let ws_err = fx
+            .err(
+                "send_http_batch",
+                json!({ "workspaceId": fx.workspace_id, "requestIds": [ws_id] }),
+            )
+            .await;
+        assert!(ws_err.contains("WebSocket request"), "{ws_err}");
+        assert!(hits.lock().await.is_empty());
+
         fx.finish().await;
     }
 }

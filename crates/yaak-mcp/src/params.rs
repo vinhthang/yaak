@@ -57,6 +57,15 @@ pub struct WorkspaceParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct GetEnvironmentParams {
+    #[schemars(description = "The environment ID")]
+    pub id: String,
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct GetHttpRequestParams {
     #[schemars(description = "The HTTP request ID")]
     pub id: String,
@@ -75,6 +84,42 @@ pub struct SendHttpRequestParams {
     pub environment_id: Option<String>,
     #[schemars(description = WORKSPACE_ID)]
     pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GetResponseBodyParams {
+    #[schemars(description = "A response ID (rs_...) or HTTP request ID (rq_...)")]
+    pub id: String,
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[schemars(
+        description = "Include base64-encoded body bytes in bodyBase64 (useful for binary payloads)"
+    )]
+    pub include_base64: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SendHttpBatchParams {
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[schemars(description = "Folder ID to send all HTTP requests recursively")]
+    pub folder_id: Option<String>,
+    #[schemars(
+        description = "Explicit list of HTTP request IDs to send (mutually exclusive with folderId)"
+    )]
+    pub request_ids: Option<Vec<String>>,
+    #[schemars(description = "Optional environment ID override for all requests in this batch")]
+    pub environment_id: Option<String>,
+    #[schemars(
+        description = "Send requests concurrently instead of sequentially (default: false)"
+    )]
+    pub parallel: Option<bool>,
+    #[schemars(
+        description = "Stop sequential execution on first transport error or HTTP status >= 400 (default: false)"
+    )]
+    pub fail_fast: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

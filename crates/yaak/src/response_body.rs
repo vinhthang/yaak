@@ -65,6 +65,44 @@ impl<'a> FileResponseBodyStore<'a> {
     fn body_path(&self, response_id: &str) -> Result<Option<String>> {
         Ok(self.query_manager.connect().get_http_response(response_id)?.body_path)
     }
+
+    pub fn has_stored_body(&self, response_id: &str) -> Result<bool> {
+        Ok(self.body_path(response_id)?.is_some())
+    }
+}
+
+/// Read an entire stored response body across [`MAX_CHUNK_BYTES`] chunks.
+pub fn read_all_bytes(store: &impl ResponseBodyStore, response_id: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let chunk = store.read_chunk(response_id, offset, MAX_CHUNK_BYTES)?;
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Read the raw body bytes from a completed send result without truncating at [`MAX_CHUNK_BYTES`].
+pub fn sent_response_bytes(
+    store: &FileResponseBodyStore<'_>,
+    response_id: &str,
+    body: crate::send::ResponseBody,
+) -> Option<Vec<u8>> {
+    match body {
+        crate::send::ResponseBody::Returned(bytes) => Some(bytes),
+        crate::send::ResponseBody::Stored => {
+            if store.has_stored_body(response_id).ok()? {
+                read_all_bytes(store, response_id).ok()
+            } else {
+                None
+            }
+        }
+        crate::send::ResponseBody::Streamed => None,
+    }
 }
 
 impl ResponseBodyStore for FileResponseBodyStore<'_> {
@@ -231,5 +269,17 @@ mod tests {
         std::fs::write(tmp.path().join("rs_ephemeral1"), b"access_token=abc").unwrap();
 
         assert!(FileResponseBodyStore::new(&qm).info("rs_ephemeral1").is_err());
+    }
+
+    #[test]
+    fn read_all_bytes_reads_bodies_larger_than_max_chunk_bytes() {
+        let len = MAX_CHUNK_BYTES as usize + 4096;
+        let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let (qm, _tmp, id) = seed(Some(&payload));
+        let store = FileResponseBodyStore::new(&qm);
+        assert!(store.has_stored_body(&id).unwrap());
+        let actual = read_all_bytes(&store, &id).unwrap();
+        assert_eq!(actual.len(), payload.len());
+        assert_eq!(actual, payload);
     }
 }
