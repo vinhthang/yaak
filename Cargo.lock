@@ -11778,7 +11778,9 @@ dependencies = [
 name = "yaak-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
+ "futures",
  "http-body-util",
  "hyper",
  "hyper-util",

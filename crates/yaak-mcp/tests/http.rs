@@ -1,7 +1,7 @@
 use reqwest::StatusCode;
 use std::sync::Arc;
-use yaak_mcp::{HostResult, McpHost, WorkspaceInfo};
-use yaak_models::models::{Folder, HttpRequest, HttpResponse};
+use yaak_mcp::{EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WorkspaceInfo};
+use yaak_models::models::{Environment, Folder, HttpRequest};
 use yaak_plugins::events::ShowToastRequest;
 
 struct EmptyHost;
@@ -12,6 +12,12 @@ impl McpHost for EmptyHost {
     }
     fn active_environment_id(&self, _: &str) -> HostResult<Option<String>> {
         Ok(None)
+    }
+    fn list_environments(&self, _: &str) -> HostResult<Vec<EnvironmentSummary>> {
+        Ok(Vec::new())
+    }
+    fn get_environment(&self, _: &str, _: &str) -> HostResult<Environment> {
+        Err("missing".into())
     }
     fn list_http_requests(&self, _: &str) -> HostResult<Vec<HttpRequest>> {
         Ok(Vec::new())
@@ -28,6 +34,13 @@ impl McpHost for EmptyHost {
     fn list_folders(&self, _: &str) -> HostResult<Vec<Folder>> {
         Ok(Vec::new())
     }
+    fn list_folder_http_requests_recursive(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> HostResult<Vec<HttpRequest>> {
+        Ok(Vec::new())
+    }
     fn upsert_folder(&self, f: &Folder) -> HostResult<Folder> {
         Ok(f.clone())
     }
@@ -39,7 +52,10 @@ impl McpHost for EmptyHost {
         _: &str,
         _: HttpRequest,
         _: Option<String>,
-    ) -> HostResult<HttpResponse> {
+    ) -> HostResult<SentHttpResponse> {
+        Err("missing".into())
+    }
+    fn get_http_response(&self, _: &str, _: &str) -> HostResult<SentHttpResponse> {
         Err("missing".into())
     }
     fn show_toast(&self, _: ShowToastRequest) -> HostResult<()> {

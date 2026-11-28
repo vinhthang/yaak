@@ -54,7 +54,7 @@ async fn mcp_serves_tools_over_stdio() {
         serde_json::from_str::<Value>(&text).unwrap()
     };
 
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 15);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 19);
     assert_eq!(
         call("list_workspaces", json!({})).await,
         json!([{ "id": "wk_test", "name": "Seed Workspace" }])
@@ -62,6 +62,13 @@ async fn mcp_serves_tools_over_stdio() {
     let response = call("send_http_request", json!({ "id": "rq_mcp" })).await;
     assert_eq!(response["status"], 200);
     assert_eq!(response["requestId"], "rq_mcp");
+    assert_eq!(response["body"], "hello from mcp");
+
+    let batch = call("send_http_batch", json!({ "requestIds": ["rq_mcp"] })).await;
+    assert_eq!(batch["total"], 1);
+    assert_eq!(batch["succeeded"], 1);
+    assert_eq!(batch["failed"], 0);
+    assert_eq!(batch["results"][0]["response"]["body"], "hello from mcp");
 
     client.cancel().await.unwrap();
     assert!(child.wait().await.unwrap().success());
@@ -266,7 +273,10 @@ async fn mcp_show_toast_prints_the_message_to_stderr() {
 
 /// Spawns `yaak mcp --http` with `args` and returns the child, the URL it
 /// printed, and the token it printed or was given.
-async fn spawn_http(data_dir: &std::path::Path, args: &[&str]) -> (tokio::process::Child, String, String) {
+async fn spawn_http(
+    data_dir: &std::path::Path,
+    args: &[&str],
+) -> (tokio::process::Child, String, String) {
     use tokio::io::AsyncBufReadExt;
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_yaak"))
@@ -364,7 +374,7 @@ async fn mcp_http_requires_the_token() {
     let (status, _, body) = post(&client, &url, auth, Some(&session), list).await;
     assert_eq!(status, reqwest::StatusCode::OK);
     let tools = body.unwrap()["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 15);
+    assert_eq!(tools, 19);
 
     child.kill().await.unwrap();
 }

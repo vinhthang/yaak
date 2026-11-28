@@ -1,5 +1,6 @@
 use crate::params::*;
-use crate::{HostResult, McpHost, WorkspaceInfo};
+use crate::{HostResult, McpHost, SentHttpResponse, WorkspaceInfo};
+use base64::Engine as _;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
@@ -90,6 +91,36 @@ impl<H: McpHost> YaakMcpServer<H> {
     fn find_folder(&self, workspace_id: &str, id: &str) -> HostResult<Option<Folder>> {
         Ok(self.host.list_folders(workspace_id)?.into_iter().find(|f| f.id == id))
     }
+
+    async fn execute_batch_item(
+        &self,
+        workspace_id: &str,
+        request: HttpRequest,
+        environment_id: Option<String>,
+    ) -> (bool, Value) {
+        let req_id = request.id.clone();
+        let req_name = request.name.clone();
+        match self.host.send_http_request(workspace_id, request, environment_id).await {
+            Ok(sent) => {
+                let ok =
+                    sent.response.error.is_none() && (100..400).contains(&sent.response.status);
+                match sent_response_to_value(sent, false) {
+                    Ok(response) => (
+                        ok,
+                        json!({ "requestId": req_id, "name": req_name, "ok": ok, "response": response }),
+                    ),
+                    Err(error) => (
+                        false,
+                        json!({ "requestId": req_id, "name": req_name, "ok": false, "error": error }),
+                    ),
+                }
+            }
+            Err(error) => (
+                false,
+                json!({ "requestId": req_id, "name": req_name, "ok": false, "error": error }),
+            ),
+        }
+    }
 }
 
 #[tool_router]
@@ -126,6 +157,32 @@ impl<H: McpHost> YaakMcpServer<H> {
     }
 
     #[tool(
+        name = "list_environments",
+        title = "List Environments",
+        description = "List all workspace environments (base and sub-environments) with variable names"
+    )]
+    async fn list_environments(&self, Parameters(p): Parameters<WorkspaceParams>) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        to_json(&self.host.list_environments(&workspace.id)?)
+    }
+
+    #[tool(
+        name = "get_environment",
+        title = "Get Environment",
+        description = "Get details and variables for an environment by ID (encrypted values are redacted)"
+    )]
+    async fn get_environment(&self, Parameters(p): Parameters<GetEnvironmentParams>) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let mut env = self.host.get_environment(&workspace.id, &p.id)?;
+        for var in &mut env.variables {
+            if var.value.starts_with("YENC_") {
+                var.value = "[ENCRYPTED]".to_string();
+            }
+        }
+        to_json(&env)
+    }
+
+    #[tool(
         name = "list_http_requests",
         title = "List HTTP Requests",
         description = "List all HTTP requests in a workspace"
@@ -159,15 +216,94 @@ impl<H: McpHost> YaakMcpServer<H> {
     ) -> ToolResult {
         let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
         let request = self.require_http_request(&p.id)?;
-        let response =
-            self.host.send_http_request(&workspace.id, request, p.environment_id).await?;
+        let sent = self.host.send_http_request(&workspace.id, request, p.environment_id).await?;
+        format_sent_response(sent, false)
+    }
 
-        // Plugins never saw where the host keeps the body, so neither do MCP clients
-        let mut response = serde_json::to_value(response).map_err(|e| e.to_string())?;
-        if let Value::Object(fields) = &mut response {
-            fields.remove("bodyPath");
+    #[tool(
+        name = "get_response_body",
+        title = "Get Response Body",
+        description = "Get the latest stored HTTP response metadata and body for a request ID or response ID"
+    )]
+    async fn get_response_body(
+        &self,
+        Parameters(p): Parameters<GetResponseBodyParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let sent = self.host.get_http_response(&workspace.id, &p.id)?;
+        format_sent_response(sent, p.include_base64.unwrap_or(false))
+    }
+
+    #[tool(
+        name = "send_http_batch",
+        title = "Send HTTP Batch",
+        description = "Send all HTTP requests in a folder, workspace, or explicit request ID list sequentially or in parallel"
+    )]
+    async fn send_http_batch(&self, Parameters(p): Parameters<SendHttpBatchParams>) -> ToolResult {
+        if p.folder_id.is_some() && p.request_ids.is_some() {
+            return Err("folderId and requestIds are mutually exclusive".to_string());
         }
-        to_json(&response)
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let requests = if let Some(ids) = p.request_ids {
+            if ids.is_empty() {
+                return Err("requestIds cannot be empty".to_string());
+            }
+            let mut list = Vec::with_capacity(ids.len());
+            for id in ids {
+                let req = self.require_http_request(&id)?;
+                if req.workspace_id != workspace.id {
+                    return Err(format!(
+                        "HTTP request {id} does not belong to workspace {}",
+                        workspace.id
+                    ));
+                }
+                list.push(req);
+            }
+            list
+        } else if let Some(folder_id) = p.folder_id {
+            self.host.list_folder_http_requests_recursive(&workspace.id, &folder_id)?
+        } else {
+            let mut list = self.host.list_http_requests(&workspace.id)?;
+            list.sort_by(|a, b| {
+                a.sort_priority.total_cmp(&b.sort_priority).then_with(|| a.id.cmp(&b.id))
+            });
+            list
+        };
+
+        let total = requests.len();
+        let parallel = p.parallel.unwrap_or(false);
+        let fail_fast = p.fail_fast.unwrap_or(false);
+        let mut stopped_early = false;
+        let outcomes: Vec<(bool, Value)> =
+            if parallel {
+                futures::future::join_all(requests.into_iter().map(|req| {
+                    self.execute_batch_item(&workspace.id, req, p.environment_id.clone())
+                }))
+                .await
+            } else {
+                let mut acc = Vec::with_capacity(total);
+                for req in requests {
+                    let (ok, item) =
+                        self.execute_batch_item(&workspace.id, req, p.environment_id.clone()).await;
+                    acc.push((ok, item));
+                    if !ok && fail_fast {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                acc
+            };
+
+        let succeeded = outcomes.iter().filter(|(ok, _)| *ok).count();
+        let failed = outcomes.len() - succeeded;
+        let results: Vec<Value> = outcomes.into_iter().map(|(_, item)| item).collect();
+        to_json(&json!({
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "stoppedEarly": stopped_early,
+            "results": results,
+        }))
     }
 
     #[tool(
@@ -301,6 +437,39 @@ impl<H: McpHost> ServerHandler for YaakMcpServer<H> {
         info.server_info = Implementation::new("yaak-mcp-server", env!("CARGO_PKG_VERSION"));
         info
     }
+}
+
+fn sent_response_to_value(sent: SentHttpResponse, include_base64: bool) -> HostResult<Value> {
+    // Plugins never saw where the host keeps the body, so neither do MCP clients
+    let mut response = serde_json::to_value(sent.response).map_err(|e| e.to_string())?;
+    if let Value::Object(fields) = &mut response {
+        fields.remove("bodyPath");
+        if let Some(bytes) = sent.body {
+            let encoded = if include_base64 {
+                Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+            } else {
+                None
+            };
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    fields.insert("body".into(), Value::String(text));
+                }
+                Err(err) => {
+                    let raw = err.into_bytes();
+                    fields.insert("bodyBinary".into(), Value::Bool(true));
+                    fields.insert("bodyByteLength".into(), json!(raw.len()));
+                }
+            }
+            if let Some(b64) = encoded {
+                fields.insert("bodyBase64".into(), Value::String(b64));
+            }
+        }
+    }
+    Ok(response)
+}
+
+fn format_sent_response(sent: SentHttpResponse, include_base64: bool) -> ToolResult {
+    to_json(&sent_response_to_value(sent, include_base64)?)
 }
 
 fn to_json<T: Serialize>(value: &T) -> ToolResult {

@@ -8,7 +8,7 @@ mod server;
 
 use serde::Serialize;
 use std::future::Future;
-use yaak_models::models::{Folder, HttpRequest, HttpResponse};
+use yaak_models::models::{Environment, Folder, HttpRequest, HttpResponse};
 use yaak_plugins::events::ShowToastRequest;
 
 pub use server::YaakMcpServer;
@@ -21,6 +21,25 @@ pub struct WorkspaceInfo {
     pub name: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SentHttpResponse {
+    pub response: HttpResponse,
+    pub body: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentSummary {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub parent_model: String,
+    pub parent_id: Option<String>,
+    pub is_base: bool,
+    pub color: Option<String>,
+    pub variable_names: Vec<String>,
+}
+
 /// What the tools need from whichever process hosts them. Errors are shown to
 /// the MCP client as is.
 pub trait McpHost: Send + Sync + 'static {
@@ -31,12 +50,20 @@ pub trait McpHost: Send + Sync + 'static {
     /// The environment a send uses when the caller names none.
     fn active_environment_id(&self, workspace_id: &str) -> HostResult<Option<String>>;
 
+    fn list_environments(&self, workspace_id: &str) -> HostResult<Vec<EnvironmentSummary>>;
+    fn get_environment(&self, workspace_id: &str, environment_id: &str) -> HostResult<Environment>;
+
     fn list_http_requests(&self, workspace_id: &str) -> HostResult<Vec<HttpRequest>>;
     fn get_http_request(&self, id: &str) -> HostResult<Option<HttpRequest>>;
     fn upsert_http_request(&self, request: &HttpRequest) -> HostResult<HttpRequest>;
     fn delete_http_request(&self, id: &str) -> HostResult<HttpRequest>;
 
     fn list_folders(&self, workspace_id: &str) -> HostResult<Vec<Folder>>;
+    fn list_folder_http_requests_recursive(
+        &self,
+        workspace_id: &str,
+        folder_id: &str,
+    ) -> HostResult<Vec<HttpRequest>>;
     fn upsert_folder(&self, folder: &Folder) -> HostResult<Folder>;
     fn delete_folder(&self, id: &str) -> HostResult<Folder>;
 
@@ -47,7 +74,11 @@ pub trait McpHost: Send + Sync + 'static {
         workspace_id: &str,
         request: HttpRequest,
         environment_id: Option<String>,
-    ) -> impl Future<Output = HostResult<HttpResponse>> + Send;
+    ) -> impl Future<Output = HostResult<SentHttpResponse>> + Send;
+
+    /// Retrieve a stored HTTP response and its body bytes by response ID or
+    /// HTTP request ID (resolving the latest stored response for that request).
+    fn get_http_response(&self, workspace_id: &str, id: &str) -> HostResult<SentHttpResponse>;
 
     fn show_toast(&self, toast: ShowToastRequest) -> HostResult<()>;
 }
