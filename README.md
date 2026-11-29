@@ -25,6 +25,44 @@
 
 ![Yaak API Client](https://yaak.app/static/screenshot.png)
 
+## 🤖 AI-Agent-Maintained Fork (`vinhthang/yaak`)
+
+> [!NOTE]
+> This repository is an **actively maintained fork** of [`mountain-loop/yaak`](https://github.com/mountain-loop/yaak), developed and maintained with **AI coding agents in the loop** to ship agent-native API workflows, richer Model Context Protocol (`yaak mcp`) tooling, and fast community-driven improvements while staying synced with upstream.
+
+### How This Fork Is Maintained
+
+- **AI Agent in the Loop:** Features, bug fixes, upstream syncs, unit/integration tests (`cargo test`, `clippy`), and edge-case/mutation checks are continuously developed, reviewed, and verified using AI coding agents alongside human review.
+- **Agent-First API Client Focus:** Built so coding agents (Claude Code, Antigravity, Cursor, Codex) and developers can share the same local Yaak workspace with full response observability and automatic secret redaction.
+- **Upstream Alignment:** Enhancements are kept modular and proposed upstream ([`mountain-loop/yaak`](https://github.com/mountain-loop/yaak)) where appropriate, while shipping immediately on this fork without blocking on manual triage queues.
+
+### Shipped Enhancements Beyond Upstream (`yaak mcp`)
+
+| Capability                            | MCP Tools                                | Details                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| :------------------------------------ | :--------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Full Response Bodies**              | `send_http_request`, `get_response_body` | `send_http_request` returns inline UTF-8 `body`, `bodyBinary`, and `bodyByteLength` (looping across all `MAX_CHUNK_BYTES` windows so responses > 8 MiB are never truncated). `get_response_body` inspects stored responses by `rs_...` or latest `rq_...` (optional `includeBase64`) without re-sending mutating requests ([YK-1165](https://yaak.app/feedback/posts/mcp-send_http_request-doesnt-return-the-response-body)). |
+| **Secret-Safe Environment Discovery** | `list_environments`, `get_environment`   | Discovers workspace base and sub-environments (`variableNames` only during listing) and inspects environment variables with `YENC_*` encrypted secrets redacted to `"[ENCRYPTED]"` ([YK-1186](https://yaak.app/feedback/posts/mcp-add-list_environments-and-get_environment-tools)).                                                                                                                                          |
+| **Batch & Folder Execution**          | `send_http_batch`                        | Executes a workspace, folder (recursively in `sortPriority` order), or explicit `requestIds` list over MCP with `environmentId`, `parallel`, and `failFast` controls ([YK-1185](https://yaak.app/feedback/posts/mcp-add-send_http_batch-or-send_folder-for-running-request-sets)).                                                                                                                                            |
+
+### Quick Start (`yaak mcp` from Source)
+
+```bash
+cargo build --release -p yaak-cli --bin yaak
+```
+
+Register the binary in your MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "yaak": {
+      "command": "/path/to/yaak/target/release/yaak",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
 ## Install
 
 Download Yaak for macOS, Windows, or Linux from [yaak.app/download](https://yaak.app/download). Package managers and other install methods are in the [installation docs](https://yaak.app/docs/getting-started/installation).
@@ -58,12 +96,12 @@ Built with [Tauri](https://tauri.app), Rust, and React, it’s fast, lightweight
 - Pick from built-in themes or build your own.
 - Create plugins to extend authentication, template tags, or the UI.
 
-## Contribution Policy
+## Contributing
 
-> [!IMPORTANT]
-> Community PRs are currently limited to bug fixes.
-> If your PR is not a bug fix, link the [feedback item](https://yaak.app/feedback) where @gschier explicitly gave you permission to work on it.
-> See [`CONTRIBUTING.md`](CONTRIBUTING.md) for policy details and [`DEVELOPMENT.md`](DEVELOPMENT.md) for local setup.
+Issues and PRs (including agent-assisted PRs with passing tests) for MCP, CLI, and agent-workflow improvements are welcome on this fork! See [`DEVELOPMENT.md`](DEVELOPMENT.md) for local setup.
+
+> [!NOTE]
+> If you are opening a PR directly against upstream [`mountain-loop/yaak`](https://github.com/mountain-loop/yaak), upstream limits community PRs to bug fixes unless linked to an approved [feedback item](https://yaak.app/feedback) — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Useful Resources
 
