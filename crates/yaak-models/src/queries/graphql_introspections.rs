@@ -4,8 +4,7 @@ use crate::models::{GraphQlIntrospection, GraphQlIntrospectionIden};
 use crate::util::UpdateSource;
 use chrono::{Duration, Utc};
 use sea_query::ExprTrait;
-use sea_query::{Expr, Query, SqliteQueryBuilder};
-use sea_query_rusqlite::RusqliteBinder;
+use sea_query::{Expr, Query};
 
 impl<'a> ClientDb<'a> {
     pub fn get_graphql_introspection(&self, request_id: &str) -> Option<GraphQlIntrospection> {
@@ -42,13 +41,11 @@ impl<'a> WriteDb<'a> {
 
     pub fn delete_expired_graphql_introspections(&self) -> Result<()> {
         let cutoff = Utc::now().naive_utc() - Duration::days(7);
-        let (sql, params) = Query::delete()
+        let stmt = Query::delete()
             .from_table(GraphQlIntrospectionIden::Table)
             .cond_where(Expr::col(GraphQlIntrospectionIden::UpdatedAt).lt(cutoff))
-            .build_rusqlite(SqliteQueryBuilder);
-
-        let mut stmt = self.conn().resolve().prepare(sql.as_str())?;
-        stmt.execute(&*params.as_params())?;
+            .to_owned();
+        self.ctx.execute_delete(&stmt)?;
         Ok(())
     }
 }

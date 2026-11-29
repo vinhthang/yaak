@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod auth;
 pub mod cookie_jar;
+pub mod db;
 pub mod environment;
 pub mod folder;
 pub mod import_export;

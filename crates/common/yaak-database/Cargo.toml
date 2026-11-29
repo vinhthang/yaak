@@ -26,9 +26,13 @@ tempfile = "3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The OpenSSL SQLCipher links, initialized without its exit-time cleanup.
+bytes = "1"
 openssl-sys = { version = "0.9", optional = true }
+postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1"] }
 r2d2 = "0.8.10"
+r2d2_postgres = "0.18"
 r2d2_sqlite = { version = "0.32" }
+tokio = { workspace = true, features = ["rt"] }
 
 # nanoid pulls getrandom, which needs to be told how to reach the browser's
 # CSPRNG on wasm32-unknown-unknown. Native targets are unaffected.

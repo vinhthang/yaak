@@ -7,10 +7,11 @@ use crate::models::{
     GraphQlIntrospection, GraphQlIntrospectionIden, GrpcConnection, GrpcConnectionIden, GrpcEvent,
     GrpcEventIden, GrpcRequest, GrpcRequestIden, HttpRequest, HttpRequestHeader, HttpRequestIden,
     HttpResponse, HttpResponseEvent, HttpResponseEventIden, HttpResponseIden, ImportSource,
-    ImportSourceIden, ResolvedHttpRequestSettings, ResolvedSetting, SyncState, SyncStateIden,
-    WebsocketConnection, WebsocketConnectionIden, WebsocketEvent, WebsocketEventIden,
-    WebsocketRequest, WebsocketRequestIden, Workspace, WorkspaceIden, WorkspaceMeta,
-    WorkspaceMetaIden,
+    ImportSourceIden, RequestFormat, RequestFormatIden, ResolvedHttpRequestSettings,
+    ResolvedSetting, SyncState, SyncStateIden, UrlSetting, UrlSettingIden, WebsiteCollection,
+    WebsiteCollectionIden, WebsocketConnection, WebsocketConnectionIden, WebsocketEvent,
+    WebsocketEventIden, WebsocketRequest, WebsocketRequestIden, Workspace, WorkspaceIden,
+    WorkspaceMeta, WorkspaceMetaIden,
 };
 use crate::util::UpdateSource;
 use log::warn;
@@ -124,19 +125,27 @@ impl<'a> WriteDb<'a> {
         }
         self.delete_many_untracked::<ImportSource>(ImportSourceIden::WorkspaceId, wid)?;
         self.delete_many_untracked::<SyncState>(SyncStateIden::WorkspaceId, wid)?;
+        self.delete_many_untracked::<WebsiteCollection>(WebsiteCollectionIden::WorkspaceId, wid)?;
+        self.delete_many_untracked::<UrlSetting>(UrlSettingIden::WorkspaceId, wid)?;
+        self.delete_many_untracked::<RequestFormat>(RequestFormatIden::WorkspaceId, wid)?;
         self.delete_many_untracked::<WorkspaceMeta>(WorkspaceMetaIden::WorkspaceId, wid)?;
         let deleted = self.delete(workspace, source)?;
 
         // Best-effort cleanup of response bodies (disk files and blob chunks).
         // Failures only orphan unreferenced data, and are logged.
         for m in responses {
-            if let Some(p) = m.body_path {
-                if let Err(e) = std::fs::remove_file(&p) {
+            if let Some(p) = m.body_path.as_deref()
+                && !p.starts_with("blob://")
+            {
+                if let Err(e) = std::fs::remove_file(p) {
                     warn!("Failed to delete response body file {p:?}: {e}");
                 }
             }
             let pattern = format!("{}.%", m.id);
-            if let Err(e) = blobs.with_tx(|b| b.delete_chunks_like(&pattern)) {
+            if let Err(e) = blobs.with_tx(|b| {
+                b.delete_chunks(&m.id)?;
+                b.delete_chunks_like(&pattern)
+            }) {
                 warn!("Failed to delete blobs for response {}: {e}", m.id);
             }
         }

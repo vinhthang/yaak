@@ -1,6 +1,5 @@
 use super::{conflict_free_name, merge_headers};
 use crate::client_db::{ClientDb, WriteDb};
-use crate::connection_or_tx::ConnectionOrTx;
 use crate::error::Result;
 use crate::models::{
     AnyModel, Environment, EnvironmentIden, Folder, FolderIden, GrpcRequest, GrpcRequestIden,
@@ -129,11 +128,6 @@ impl<'a> ClientDb<'a> {
 
 impl<'a> WriteDb<'a> {
     pub fn delete_folder(&self, folder: &Folder, source: &UpdateSource) -> Result<Folder> {
-        match self.conn() {
-            ConnectionOrTx::Connection(_) => {}
-            ConnectionOrTx::Transaction(_) => {}
-        }
-
         let fid = &folder.id;
         for m in self.find_many::<HttpRequest>(HttpRequestIden::FolderId, fid, None)? {
             self.delete_http_request(&m, source)?;

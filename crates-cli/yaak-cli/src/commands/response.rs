@@ -203,11 +203,15 @@ fn show(ctx: &CliContext, id: &str) -> CommandResult {
 fn body(ctx: &CliContext, id: &str) -> CommandResult {
     let bytes = match resolve_response(ctx, id)? {
         StoredResponse::Http(response) => {
-            let Some(body_path) = response.body_path else {
+            if response.body_path.is_none() {
                 return Err(format!("Response {} has no stored body", response.id));
-            };
-            std::fs::read(&body_path)
-                .map_err(|e| format!("Failed to read response body at {body_path}: {e}"))?
+            }
+            let store = yaak::response_body::StorageResponseBodyStore::new(
+                ctx.query_manager(),
+                ctx.blob_manager(),
+            );
+            yaak::response_body::read_all_bytes(&store, &response.id)
+                .map_err(|e| format!("Failed to read response body for {}: {e}", response.id))?
         }
         StoredResponse::Grpc(connection) => {
             let mut events = ctx

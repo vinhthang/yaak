@@ -4,8 +4,12 @@ use crate::util::generate_prefixed_id;
 use include_dir::{Dir, include_dir};
 use log::{debug, info};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::RefCell;
 use std::ops::Deref;
-use yaak_database::{ConnectionOrTx, SqlitePool};
+#[cfg(not(target_arch = "wasm32"))]
+use yaak_database::PostgresPool;
+use yaak_database::{ConnectionOrTx, DbRow, SqlitePool};
 
 static BLOB_MIGRATIONS_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/blob_migrations");
 
@@ -24,27 +28,58 @@ impl BodyChunk {
     }
 }
 
-/// Manages the blob database: a reader pool and a single writer, for the
-/// same reason as [`crate::query_manager::QueryManager`].
-// Pools are internally synchronized — don't wrap them in a Mutex. A Mutex held across the
-// blocking `get()` serializes every blob access behind the slowest waiter, freezing the
-// whole app whenever the pool is exhausted.
+#[derive(Debug, Clone)]
+enum BlobBackend {
+    Sqlite {
+        readers: SqlitePool,
+        writer: SqlitePool,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Postgres { pool: PostgresPool },
+}
+
+/// Manages the blob database: either SQLite (reader pool + single writer)
+/// or PostgreSQL (`body_chunks` in the primary Postgres database).
 #[derive(Debug, Clone)]
 pub struct BlobManager {
-    readers: SqlitePool,
-    writer: SqlitePool,
+    backend: BlobBackend,
 }
 
 impl BlobManager {
     /// `writer` must be a pool with a single connection.
     pub fn new(readers: SqlitePool, writer: SqlitePool) -> Self {
-        Self { readers, writer }
+        Self { backend: BlobBackend::Sqlite { readers, writer } }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_postgres(pool: PostgresPool) -> Self {
+        Self { backend: BlobBackend::Postgres { pool } }
+    }
+
+    pub fn is_postgres(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self.backend, BlobBackend::Postgres { .. })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// A read handle from the reader pool.
     pub fn connect(&self) -> BlobContext<'_> {
-        let conn = self.readers.get().expect("Failed to get blob DB connection from pool");
-        BlobContext { conn: ConnectionOrTx::Connection(conn) }
+        match &self.backend {
+            BlobBackend::Sqlite { readers, .. } => {
+                let conn = readers.get().expect("Failed to get blob DB connection from pool");
+                BlobContext { conn: ConnectionOrTx::Connection(conn) }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            BlobBackend::Postgres { pool } => {
+                let conn = pool.get().expect("Failed to get PostgreSQL blob connection from pool");
+                BlobContext { conn: ConnectionOrTx::PostgresConnection(RefCell::new(conn)) }
+            }
+        }
     }
 
     /// Run `func` in a transaction on the writer connection.
@@ -55,22 +90,57 @@ impl BlobManager {
     where
         E: From<crate::error::Error>,
     {
-        let conn = self.writer.get().map_err(crate::error::Error::SqlPoolError)?;
-        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
-            .map_err(crate::error::Error::SqlError)?;
-        let writer = BlobWriter { ctx: BlobContext { conn: ConnectionOrTx::Transaction(&tx) } };
-        match func(&writer) {
-            Ok(val) => {
-                tx.commit().map_err(|e| {
-                    GenericError(format!("Failed to commit blob transaction {e:?}"))
-                })?;
-                Ok(val)
+        match &self.backend {
+            BlobBackend::Sqlite { writer, .. } => {
+                let conn = writer.get().map_err(crate::error::Error::SqlPoolError)?;
+                let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+                    .map_err(crate::error::Error::SqlError)?;
+                let writer =
+                    BlobWriter { ctx: BlobContext { conn: ConnectionOrTx::Transaction(&tx) } };
+
+                match func(&writer) {
+                    Ok(val) => {
+                        tx.commit().map_err(|e| {
+                            GenericError(format!("Failed to commit blob transaction {e:?}"))
+                        })?;
+                        Ok(val)
+                    }
+                    Err(e) => {
+                        tx.rollback().map_err(|e| {
+                            GenericError(format!("Failed to rollback blob transaction {e:?}"))
+                        })?;
+                        Err(e)
+                    }
+                }
             }
-            Err(e) => {
-                tx.rollback().map_err(|e| {
-                    GenericError(format!("Failed to rollback blob transaction {e:?}"))
-                })?;
-                Err(e)
+            #[cfg(not(target_arch = "wasm32"))]
+            BlobBackend::Postgres { pool } => {
+                let mut conn = pool.get().map_err(crate::error::Error::SqlPoolError)?;
+                let tx = conn.transaction().map_err(crate::error::Error::PostgresError)?;
+                let tx_cell = RefCell::new(tx);
+                let result = {
+                    let writer = BlobWriter {
+                        ctx: BlobContext { conn: ConnectionOrTx::PostgresTransaction(&tx_cell) },
+                    };
+                    func(&writer)
+                };
+
+                match result {
+                    Ok(val) => {
+                        let tx = tx_cell.into_inner();
+                        tx.commit().map_err(|e| {
+                            GenericError(format!("Failed to commit blob transaction {e:?}"))
+                        })?;
+                        Ok(val)
+                    }
+                    Err(e) => {
+                        let tx = tx_cell.into_inner();
+                        tx.rollback().map_err(|e| {
+                            GenericError(format!("Failed to rollback blob transaction {e:?}"))
+                        })?;
+                        Err(e)
+                    }
+                }
             }
         }
     }
@@ -82,62 +152,150 @@ pub struct BlobContext<'a> {
 }
 
 impl<'a> BlobContext<'a> {
+    fn map_chunk_row(row: &DbRow<'_>) -> yaak_database::Result<BodyChunk> {
+        Ok(BodyChunk {
+            id: row.get(0)?,
+            body_id: row.get(1)?,
+            chunk_index: row.get(2)?,
+            data: row.get(3)?,
+        })
+    }
+
     /// Get all chunks for a body, ordered by chunk_index.
     pub fn get_chunks(&self, body_id: &str) -> Result<Vec<BodyChunk>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, body_id, chunk_index, data FROM body_chunks
-             WHERE body_id = ?1 ORDER BY chunk_index ASC",
-        )?;
+        if self.conn.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return Ok(self.conn.with_postgres_mut(|pg| {
+                let rows = pg.query(
+                    "SELECT id, body_id, chunk_index, data FROM body_chunks WHERE body_id = $1 ORDER BY chunk_index ASC",
+                    &[&body_id],
+                )?;
+                rows.iter().map(|r| Self::map_chunk_row(&DbRow::Postgres(r))).collect()
+            })?);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, body_id, chunk_index, data FROM body_chunks
+                 WHERE body_id = ?1 ORDER BY chunk_index ASC",
+            )?;
+            let mut rows = stmt.query(params![body_id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(Self::map_chunk_row(&DbRow::Sqlite(row))?);
+            }
+            Ok(out)
+        }
+    }
 
-        let chunks = stmt
-            .query_map(params![body_id], |row| {
-                Ok(BodyChunk {
-                    id: row.get(0)?,
-                    body_id: row.get(1)?,
-                    chunk_index: row.get(2)?,
-                    data: row.get(3)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+    /// Read a byte range `[offset, offset + length)` across chunks ordered by `chunk_index`.
+    pub fn read_range(&self, body_id: &str, offset: u64, length: u64) -> Result<Vec<u8>> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let chunks = self.get_chunks(body_id)?;
+        let mut out = Vec::new();
+        let mut cursor = 0u64;
+        let end = offset.saturating_add(length);
 
-        Ok(chunks)
+        for chunk in chunks {
+            let len = chunk.data.len() as u64;
+            let chunk_start = cursor;
+            let chunk_end = cursor.saturating_add(len);
+            cursor = chunk_end;
+
+            if chunk_end <= offset {
+                continue;
+            }
+            if chunk_start >= end {
+                break;
+            }
+
+            let slice_start = offset.saturating_sub(chunk_start) as usize;
+            let slice_end = (end.min(chunk_end) - chunk_start) as usize;
+            out.extend_from_slice(&chunk.data[slice_start..slice_end]);
+        }
+
+        Ok(out)
     }
 
     /// List all distinct body IDs in the blob database.
     pub fn list_body_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT DISTINCT body_id FROM body_chunks")?;
-        let ids = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<std::result::Result<Vec<String>, _>>()?;
-        Ok(ids)
+        if self.conn.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return Ok(self.conn.with_postgres_mut(|pg| {
+                let rows = pg.query("SELECT DISTINCT body_id FROM body_chunks", &[])?;
+                rows.iter().map(|r| DbRow::Postgres(r).get::<String>(0)).collect()
+            })?);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let mut stmt = self.conn.prepare("SELECT DISTINCT body_id FROM body_chunks")?;
+            let ids = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(ids)
+        }
     }
 
     /// Get total size of a body without loading data.
     pub fn get_body_size(&self, body_id: &str) -> Result<usize> {
-        let size: i64 = self
-            .conn
-            .resolve()
-            .query_row(
-                "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM body_chunks WHERE body_id = ?1",
-                params![body_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        Ok(size as usize)
+        if self.conn.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return Ok(self.conn.with_postgres_mut(|pg| {
+                let rows = pg.query(
+                    "SELECT COALESCE(SUM(OCTET_LENGTH(data))::BIGINT, 0) FROM body_chunks WHERE body_id = $1",
+                    &[&body_id],
+                )?;
+                let size: i64 = match rows.first() {
+                    Some(r) => DbRow::Postgres(r).get(0)?,
+                    None => 0,
+                };
+                Ok(usize::try_from(size.max(0)).unwrap_or(0))
+            })?);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let size: i64 = self
+                .conn
+                .resolve()
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM body_chunks WHERE body_id = ?1",
+                    params![body_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            Ok(size.max(0) as usize)
+        }
     }
 
     /// Check if a body exists.
     pub fn body_exists(&self, body_id: &str) -> Result<bool> {
-        let count: i64 = self
-            .conn
-            .resolve()
-            .query_row(
-                "SELECT COUNT(*) FROM body_chunks WHERE body_id = ?1",
-                params![body_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        Ok(count > 0)
+        if self.conn.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return Ok(self.conn.with_postgres_mut(|pg| {
+                let rows =
+                    pg.query("SELECT COUNT(*) FROM body_chunks WHERE body_id = $1", &[&body_id])?;
+                let count: i64 = match rows.first() {
+                    Some(r) => DbRow::Postgres(r).get(0)?,
+                    None => 0,
+                };
+                Ok(count > 0)
+            })?);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let count: i64 = self
+                .conn
+                .resolve()
+                .query_row(
+                    "SELECT COUNT(*) FROM body_chunks WHERE body_id = ?1",
+                    params![body_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            Ok(count > 0)
+        }
     }
 }
 
@@ -157,24 +315,53 @@ impl<'a> Deref for BlobWriter<'a> {
 impl<'a> BlobWriter<'a> {
     /// Insert a single chunk.
     pub fn insert_chunk(&self, chunk: &BodyChunk) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO body_chunks (id, body_id, chunk_index, data) VALUES (?1, ?2, ?3, ?4)",
-            params![chunk.id, chunk.body_id, chunk.chunk_index, chunk.data],
-        )?;
+        if self.conn.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.conn.with_postgres_mut(|pg| {
+                pg.execute(
+                    "INSERT INTO body_chunks (id, body_id, chunk_index, data) VALUES ($1, $2, $3, $4) ON CONFLICT (body_id, chunk_index) DO UPDATE SET id = EXCLUDED.id, data = EXCLUDED.data",
+                    &[&chunk.id, &chunk.body_id, &chunk.chunk_index, &chunk.data],
+                )?;
+                Ok(())
+            })?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO body_chunks (id, body_id, chunk_index, data) VALUES (?1, ?2, ?3, ?4)",
+                params![chunk.id, chunk.body_id, chunk.chunk_index, chunk.data],
+            )?;
+        }
         Ok(())
     }
 
     /// Delete all chunks for a body.
     pub fn delete_chunks(&self, body_id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM body_chunks WHERE body_id = ?1", params![body_id])?;
+        if self.conn.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.conn.with_postgres_mut(|pg| {
+                pg.execute("DELETE FROM body_chunks WHERE body_id = $1", &[&body_id])?;
+                Ok(())
+            })?;
+        } else {
+            self.conn.execute("DELETE FROM body_chunks WHERE body_id = ?1", params![body_id])?;
+        }
         Ok(())
     }
 
     /// Delete all chunks matching a body_id prefix (e.g., "rs_abc123.%" to delete all
     /// bodies for a response).
     pub fn delete_chunks_like(&self, body_id_prefix: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM body_chunks WHERE body_id LIKE ?1", params![body_id_prefix])?;
+        if self.conn.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.conn.with_postgres_mut(|pg| {
+                pg.execute("DELETE FROM body_chunks WHERE body_id LIKE $1", &[&body_id_prefix])?;
+                Ok(())
+            })?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM body_chunks WHERE body_id LIKE ?1",
+                params![body_id_prefix],
+            )?;
+        }
         Ok(())
     }
 }

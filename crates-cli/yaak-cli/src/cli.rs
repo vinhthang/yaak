@@ -17,6 +17,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
 
+    /// Path to TOML configuration file (defaults to <data_dir>/yaak.toml)
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Database connection URL (postgres://... or postgresql://...; overrides YAAK_DATABASE_URL and yaak.toml)
+    #[arg(long = "database-url", global = true, value_name = "URL")]
+    pub database_url: Option<String>,
+
     /// Environment ID to use for variable substitution
     #[arg(long, short, global = true)]
     pub environment: Option<String>,
@@ -93,8 +101,50 @@ pub enum Commands {
     /// Response commands
     Response(ResponseArgs),
 
+    /// Database status and SQLite-to-PostgreSQL migration commands
+    Db(DbArgs),
+
     /// Serve Yaak's MCP tools to AI agents like Claude Code, over stdio or with --http
     Mcp(McpArgs),
+}
+
+#[derive(Args)]
+pub struct DbArgs {
+    #[command(subcommand)]
+    pub command: DbCommands,
+}
+
+#[derive(Subcommand)]
+pub enum DbCommands {
+    /// Show active database backend, redacted target, and record counts
+    Status {
+        /// Output status as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Migrate workspaces and requests from a SQLite database into the active database backend
+    MigrateSqlite {
+        /// Path to source Yaak SQLite database file (opened read-only)
+        #[arg(long, value_name = "FILE")]
+        from: PathBuf,
+
+        /// Path to companion Yaak blobs SQLite database (defaults to sibling blobs.sqlite if present)
+        #[arg(long, value_name = "FILE")]
+        blobs: Option<PathBuf>,
+
+        /// Migrate only the workspace matching this ID or exact name
+        #[arg(long, value_name = "ID_OR_NAME")]
+        workspace: Option<String>,
+
+        /// Infer website collections and shared URL settings for migrated workspaces
+        #[arg(long)]
+        infer_url_settings: bool,
+
+        /// Infer request format schemas and examples for migrated requests
+        #[arg(long)]
+        infer_formats: bool,
+    },
 }
 
 #[derive(Args)]

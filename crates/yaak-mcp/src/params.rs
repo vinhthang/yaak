@@ -465,3 +465,209 @@ pub struct ShowToastParams {
     #[schemars(description = "Timeout in milliseconds")]
     pub timeout: Option<f64>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionalWorkspaceFilterParams {
+    #[schemars(
+        description = "Optional workspace ID filter (lists across all workspaces when omitted)"
+    )]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWebsiteCollectionParams {
+    #[serde(skip_serializing)]
+    #[schemars(description = "Existing website collection ID (ws_...) to update")]
+    pub id: Option<String>,
+    #[serde(skip_serializing)]
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Domain or wildcard host pattern (e.g. api.example.com or *.example.com)"
+    )]
+    pub domain_pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Canonical base URL for this site (e.g. https://api.example.com)")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable website or service name")]
+    pub site_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Default environment ID used when sends to this website omit environmentId"
+    )]
+    pub default_environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Collection description or notes")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteWebsiteCollectionParams {
+    #[schemars(description = "Website collection ID to delete (ws_...)")]
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveCollectionForUrlParams {
+    #[schemars(
+        description = "Target URL or hostname to match against configured website collections"
+    )]
+    pub url: String,
+    #[schemars(
+        description = "Optional HTTP/WS method filter when returning matching request formats"
+    )]
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertUrlSettingParams {
+    #[serde(skip_serializing)]
+    #[schemars(description = "Existing URL setting ID (us_...) to update")]
+    pub id: Option<String>,
+    #[serde(skip_serializing)]
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "URL or host pattern (e.g. https://api.example.com/v1/* or *.example.com)"
+    )]
+    pub url_pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Whether this rule is active (defaults to true)")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = AUTHENTICATION_TYPE)]
+    pub authentication_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = AUTHENTICATION)]
+    pub authentication: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Default headers merged onto matching requests")]
+    pub headers: Option<Vec<Pair>>,
+    #[serde(skip_serializing)]
+    #[schemars(description = "Override TLS certificate verification for matching URLs")]
+    pub validate_certificates: Option<bool>,
+    #[serde(skip_serializing)]
+    #[schemars(description = "Override HTTP redirect following for matching URLs")]
+    pub follow_redirects: Option<bool>,
+    #[serde(skip_serializing)]
+    #[schemars(description = "Override request timeout in milliseconds (0 = no timeout)")]
+    pub request_timeout: Option<i32>,
+    #[serde(skip_serializing)]
+    #[schemars(description = "Override whether cookies are sent for matching URLs")]
+    pub send_cookies: Option<bool>,
+    #[serde(skip_serializing)]
+    #[schemars(description = "Override whether cookies are stored for matching URLs")]
+    pub store_cookies: Option<bool>,
+    #[serde(skip_serializing)]
+    #[schemars(description = "Override HTTP version: \"auto\", \"http1\", or \"http2\"")]
+    pub http_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Default environment ID when sends to matching URLs omit environmentId"
+    )]
+    pub default_environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Notes describing why these per-URL settings exist")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteUrlSettingParams {
+    #[schemars(description = "URL setting ID to delete (us_...)")]
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveUrlSettingsParams {
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[schemars(description = "Target URL to evaluate against workspace and per-URL rules")]
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListRequestFormatsParams {
+    #[schemars(description = "Optional workspace ID filter")]
+    pub workspace_id: Option<String>,
+    #[schemars(description = "Optional method filter (GET, POST, WS, etc.)")]
+    pub method: Option<String>,
+    #[schemars(description = "Optional case-insensitive URL template substring filter")]
+    pub url_substring: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRequestFormatParams {
+    #[schemars(description = "Request format ID (rf_...) or linked request ID (rq_... / wr_...)")]
+    pub id: Option<String>,
+    #[schemars(description = "Optional workspace ID filter when matching by method + url")]
+    pub workspace_id: Option<String>,
+    #[schemars(description = "Optional method filter when matching by URL")]
+    pub method: Option<String>,
+    #[schemars(description = "Concrete URL or URL template to match stored request formats")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertRequestFormatParams {
+    #[serde(skip_serializing)]
+    #[schemars(description = "Existing request format ID (rf_...) to update")]
+    pub id: Option<String>,
+    #[serde(skip_serializing)]
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Optional linked HTTP or WebSocket request ID (rq_... / wr_...)")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "HTTP/WS method (e.g. GET, POST, PUT, DELETE, WS)")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Normalized URL template (e.g. https://api.example.com/v1/items/{id})"
+    )]
+    pub url_template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Short human summary of the endpoint")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Request content type (e.g. application/json)")]
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "JSON Schema object describing path parameters")]
+    pub path_params_schema: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "JSON Schema object describing query parameters")]
+    pub query_params_schema: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "JSON Schema object describing required/common headers")]
+    pub headers_schema: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "JSON Schema object describing the request payload")]
+    pub body_schema: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Example request body string")]
+    pub example_body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "JSON Schema object describing expected responses")]
+    pub response_schema: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Additional contract notes or gotchas")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteRequestFormatParams {
+    #[schemars(description = "Request format ID to delete (rf_...)")]
+    pub id: String,
+}

@@ -1,11 +1,10 @@
 use chrono::NaiveDateTime;
-use rusqlite::Row;
 use sea_query::{IntoColumnRef, IntoIden, IntoTableRef, Order, SimpleExpr, enum_def};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use yaak_database::{
-    ModelChangeEvent, Result as DbResult, UpdateSource, UpsertModelInfo, generate_prefixed_id,
-    upsert_date,
+    DbRow, ModelChangeEvent, Result as DbResult, UpdateSource, UpsertModelInfo,
+    generate_prefixed_id, upsert_date,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -396,7 +395,7 @@ impl UpsertModelInfo for Flow {
         ]
     }
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self>
+    fn from_row(r: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -460,9 +459,15 @@ impl UpsertModelInfo for Flow {
 }
 
 /// A column added by a later migration, absent from a database read before it has run.
-fn added_column<T: rusqlite::types::FromSql>(r: &Row, name: &str) -> rusqlite::Result<Option<T>> {
-    match r.get(name) {
-        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
-        v => v,
+fn added_column<T: rusqlite::types::FromSql>(r: &DbRow<'_>, name: &str) -> DbResult<Option<T>> {
+    match r {
+        DbRow::Sqlite(sr) => match sr.get(name) {
+            Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+            v => v.map_err(yaak_database::Error::from),
+        },
+        #[cfg(not(target_arch = "wasm32"))]
+        DbRow::Postgres(_) => Err(yaak_database::Error::Database(
+            "Flow::from_row is only supported on SQLite".to_string(),
+        )),
     }
 }

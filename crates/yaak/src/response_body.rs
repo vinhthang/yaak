@@ -11,8 +11,11 @@
 use crate::error::Result;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use yaak_models::models::HttpResponseState;
+use yaak_models::blob_manager::BlobManager;
+use yaak_models::models::{HttpResponse, HttpResponseState};
 use yaak_models::query_manager::QueryManager;
+
+pub const BLOB_BODY_PREFIX: &str = "blob://";
 
 /// The most bytes one read will hand back, however much was asked for.
 ///
@@ -105,45 +108,120 @@ pub fn sent_response_bytes(
     }
 }
 
-impl ResponseBodyStore for FileResponseBodyStore<'_> {
+/// The desktop and CLI store: reads files from disk, or `blob://<id>` payloads from `BlobManager`
+/// when running with PostgreSQL response body storage.
+pub struct StorageResponseBodyStore<'a> {
+    query_manager: &'a QueryManager,
+    blob_manager: &'a BlobManager,
+}
+
+impl<'a> StorageResponseBodyStore<'a> {
+    pub fn new(query_manager: &'a QueryManager, blob_manager: &'a BlobManager) -> Self {
+        Self { query_manager, blob_manager }
+    }
+
+    pub fn has_stored_body(&self, response_id: &str) -> Result<bool> {
+        Ok(self.query_manager.connect().get_http_response(response_id)?.body_path.is_some())
+    }
+}
+
+fn response_info_from_model(
+    response: &HttpResponse,
+    blob_manager: Option<&BlobManager>,
+) -> Result<ResponseBodyInfo> {
+    let content_type = response
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.clone());
+
+    let content_length = match response.body_path.as_deref() {
+        Some(path) if path.starts_with(BLOB_BODY_PREFIX) => {
+            let body_id = &path[BLOB_BODY_PREFIX.len()..];
+            match blob_manager {
+                Some(bm) => bm.connect().get_body_size(body_id)? as u64,
+                None => 0,
+            }
+        }
+        Some(path) => std::fs::metadata(path)?.len(),
+        None => 0,
+    };
+
+    Ok(ResponseBodyInfo {
+        content_length,
+        content_type,
+        // Closed is the one terminal state: success, error, and cancel all end there.
+        complete: matches!(response.state, HttpResponseState::Closed),
+    })
+}
+
+fn read_chunk_from_path(
+    body_path: Option<&str>,
+    blob_manager: Option<&BlobManager>,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>> {
+    let Some(path) = body_path else {
+        return Ok(Vec::new());
+    };
+    let length = length.min(MAX_CHUNK_BYTES);
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(body_id) = path.strip_prefix(BLOB_BODY_PREFIX) {
+        return match blob_manager {
+            Some(bm) => Ok(bm.connect().read_range(body_id, offset, length)?),
+            None => Ok(Vec::new()),
+        };
+    }
+
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    file.take(length).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+impl ResponseBodyStore for StorageResponseBodyStore<'_> {
     fn info(&self, response_id: &str) -> Result<ResponseBodyInfo> {
         let response = self.query_manager.connect().get_http_response(response_id)?;
-
-        let content_type = response
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
-            .map(|h| h.value.clone());
-
-        let content_length = match response.body_path {
-            Some(path) => std::fs::metadata(path)?.len(),
-            None => 0,
-        };
-
-        Ok(ResponseBodyInfo {
-            content_length,
-            content_type,
-            // Closed is the one terminal state: success, error, and cancel all end there.
-            complete: matches!(response.state, HttpResponseState::Closed),
-        })
+        response_info_from_model(&response, Some(self.blob_manager))
     }
 
     fn read_chunk(&self, response_id: &str, offset: u64, length: u64) -> Result<Vec<u8>> {
-        let Some(path) = self.body_path(response_id)? else {
-            return Ok(Vec::new());
-        };
+        let response = self.query_manager.connect().get_http_response(response_id)?;
+        read_chunk_from_path(response.body_path.as_deref(), Some(self.blob_manager), offset, length)
+    }
+}
 
-        let length = length.min(MAX_CHUNK_BYTES);
-        if length == 0 {
-            return Ok(Vec::new());
+/// Read the raw body bytes from a completed send result using `StorageResponseBodyStore`.
+pub fn read_sent_response_bytes(
+    store: &StorageResponseBodyStore<'_>,
+    response_id: &str,
+    body: crate::send::ResponseBody,
+) -> Option<Vec<u8>> {
+    match body {
+        crate::send::ResponseBody::Returned(bytes) => Some(bytes),
+        crate::send::ResponseBody::Stored => {
+            if store.has_stored_body(response_id).ok()? {
+                read_all_bytes(store, response_id).ok()
+            } else {
+                None
+            }
         }
+        crate::send::ResponseBody::Streamed => None,
+    }
+}
 
-        let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(offset))?;
+impl ResponseBodyStore for FileResponseBodyStore<'_> {
+    fn info(&self, response_id: &str) -> Result<ResponseBodyInfo> {
+        let response = self.query_manager.connect().get_http_response(response_id)?;
+        response_info_from_model(&response, None)
+    }
 
-        let mut buf = Vec::new();
-        file.take(length).read_to_end(&mut buf)?;
-        Ok(buf)
+    fn read_chunk(&self, response_id: &str, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let path = self.body_path(response_id)?;
+        read_chunk_from_path(path.as_deref(), None, offset, length)
     }
 }
 
@@ -281,5 +359,61 @@ mod tests {
         let actual = read_all_bytes(&store, &id).unwrap();
         assert_eq!(actual.len(), payload.len());
         assert_eq!(actual, payload);
+    }
+
+    #[test]
+    fn storage_response_body_store_reads_blob_uris_in_windows() {
+        let temp_dir = TempDir::new().unwrap();
+        let (qm, bm, _rx) = yaak_models::init_standalone(
+            &temp_dir.path().join("db.sqlite"),
+            &temp_dir.path().join("blobs.sqlite"),
+        )
+        .unwrap();
+        let response = qm
+            .with_tx(|tx| {
+                let wk = tx.upsert_workspace(&Workspace::default(), &UpdateSource::Sync)?;
+                let req = tx.upsert_http_request(
+                    &HttpRequest { workspace_id: wk.id.clone(), ..Default::default() },
+                    &UpdateSource::Sync,
+                )?;
+                tx.upsert_http_response(
+                    &HttpResponse {
+                        workspace_id: wk.id,
+                        request_id: req.id,
+                        body_path: Some("blob://rs_blob_unit".to_string()),
+                        state: HttpResponseState::Closed,
+                        headers: vec![HttpResponseHeader {
+                            name: "Content-Type".to_string(),
+                            value: "application/octet-stream".to_string(),
+                        }],
+                        ..Default::default()
+                    },
+                    &UpdateSource::Sync,
+                    &bm,
+                )
+            })
+            .unwrap();
+        bm.with_tx(|b| {
+            b.insert_chunk(&yaak_models::blob_manager::BodyChunk::new(
+                "rs_blob_unit",
+                0,
+                b"hello ".to_vec(),
+            ))?;
+            b.insert_chunk(&yaak_models::blob_manager::BodyChunk::new(
+                "rs_blob_unit",
+                1,
+                b"postgres".to_vec(),
+            ))
+        })
+        .unwrap();
+
+        let store = StorageResponseBodyStore::new(&qm, &bm);
+        assert!(store.has_stored_body(&response.id).unwrap());
+        let info = store.info(&response.id).unwrap();
+        assert_eq!(info.content_length, 14);
+        assert!(info.complete);
+        assert_eq!(info.content_type.as_deref(), Some("application/octet-stream"));
+        assert_eq!(store.read_chunk(&response.id, 3, 6).unwrap(), b"lo pos");
+        assert_eq!(read_all_bytes(&store, &response.id).unwrap(), b"hello postgres");
     }
 }

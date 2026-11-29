@@ -11,7 +11,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
-use yaak_models::models::{Folder, HttpRequest, WebsocketEventType, WebsocketRequest};
+use yaak_models::models::{
+    Folder, HttpRequest, RequestFormat, UrlSetting, WebsiteCollection, WebsocketEventType,
+    WebsocketRequest,
+};
 use yaak_plugins::events::{Color, Icon, ShowToastRequest};
 
 type ToolResult = Result<String, String>;
@@ -585,6 +588,281 @@ impl<H: McpHost> YaakMcpServer<H> {
             timeout: Some(p.timeout.map_or(5000, |t| t as i32)),
         })?;
         Ok(format!("✓ Toast shown: \"{}\"", p.message))
+    }
+
+    #[tool(
+        name = "get_database_status",
+        title = "Get Database Status",
+        description = "Inspect the active storage backend (sqlite or postgres), config source, and row counts"
+    )]
+    async fn get_database_status(&self) -> ToolResult {
+        to_json(&self.host.get_database_status()?)
+    }
+
+    #[tool(
+        name = "list_website_collections",
+        title = "List Website Collections",
+        description = "List website domain bindings mapping sites/domains to Yaak workspace collections"
+    )]
+    async fn list_website_collections(
+        &self,
+        Parameters(p): Parameters<OptionalWorkspaceFilterParams>,
+    ) -> ToolResult {
+        to_json(&self.host.list_website_collections(p.workspace_id.as_deref())?)
+    }
+
+    #[tool(
+        name = "upsert_website_collection",
+        title = "Upsert Website Collection",
+        description = "Create or update a website-to-workspace collection binding (domain pattern, base URL, site name, default environment)"
+    )]
+    async fn upsert_website_collection(
+        &self,
+        Parameters(p): Parameters<UpsertWebsiteCollectionParams>,
+    ) -> ToolResult {
+        let collection: WebsiteCollection = if let Some(id) = p.id.as_deref() {
+            let existing = self
+                .host
+                .list_website_collections(p.workspace_id.as_deref())?
+                .into_iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| format!("Website collection with ID {id} not found"))?;
+            merge(&existing, given_fields(&p))?
+        } else {
+            let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+            let domain_pattern = p
+                .domain_pattern
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "domainPattern is required when creating a website collection".to_string()
+                })?
+                .to_string();
+            let mut fields = given_fields(&p);
+            fields.insert("domainPattern".into(), Value::String(domain_pattern));
+            let mut created: WebsiteCollection = from_fields(fields)?;
+            created.workspace_id = workspace.id;
+            created
+        };
+        to_json(&self.host.upsert_website_collection(&collection)?)
+    }
+
+    #[tool(
+        name = "delete_website_collection",
+        title = "Delete Website Collection",
+        description = "Delete a website collection binding by ID (ws_...)"
+    )]
+    async fn delete_website_collection(
+        &self,
+        Parameters(p): Parameters<DeleteWebsiteCollectionParams>,
+    ) -> ToolResult {
+        let deleted = self.host.delete_website_collection(&p.id)?;
+        Ok(format!("Deleted: {} ({})", deleted.domain_pattern, deleted.id))
+    }
+
+    #[tool(
+        name = "resolve_collection_for_url",
+        title = "Resolve Collection for URL",
+        description = "Given a website URL, resolve matching workspace collections, effective URL settings, and known request formats"
+    )]
+    async fn resolve_collection_for_url(
+        &self,
+        Parameters(p): Parameters<ResolveCollectionForUrlParams>,
+    ) -> ToolResult {
+        to_json(&self.host.resolve_collection_for_url(&p.url, p.method.as_deref())?)
+    }
+
+    #[tool(
+        name = "list_url_settings",
+        title = "List URL Settings",
+        description = "List per-URL settings rules (auth, headers, TLS verification, timeout, redirects, default environment) in a workspace"
+    )]
+    async fn list_url_settings(&self, Parameters(p): Parameters<WorkspaceParams>) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        to_json(&self.host.list_url_settings(&workspace.id)?)
+    }
+
+    #[tool(
+        name = "upsert_url_settings",
+        title = "Upsert URL Settings",
+        description = "Create or update per-URL settings (auth, headers, validateCertificates, followRedirects, requestTimeout, defaultEnvironmentId) automatically inherited by matching requests"
+    )]
+    async fn upsert_url_settings(
+        &self,
+        Parameters(p): Parameters<UpsertUrlSettingParams>,
+    ) -> ToolResult {
+        let mut rule: UrlSetting = if let Some(id) = p.id.as_deref() {
+            let existing = if let Some(wid) = p.workspace_id.as_deref() {
+                self.host.list_url_settings(wid)?
+            } else {
+                let workspaces = self.host.list_workspaces()?;
+                let mut all = Vec::new();
+                for w in workspaces {
+                    all.extend(self.host.list_url_settings(&w.id)?);
+                }
+                all
+            }
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| format!("URL setting with ID {id} not found"))?;
+            merge(&existing, given_fields(&p))?
+        } else {
+            let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+            let url_pattern = p
+                .url_pattern
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "urlPattern is required when creating URL settings".to_string())?
+                .to_string();
+            let mut fields = given_fields(&p);
+            fields.insert("urlPattern".into(), Value::String(url_pattern));
+            let mut created: UrlSetting = from_fields(fields)?;
+            created.workspace_id = workspace.id;
+            created
+        };
+
+        if let Some(v) = p.validate_certificates {
+            rule.setting_validate_certificates.enabled = true;
+            rule.setting_validate_certificates.value = v;
+        }
+        if let Some(v) = p.follow_redirects {
+            rule.setting_follow_redirects.enabled = true;
+            rule.setting_follow_redirects.value = v;
+        }
+        if let Some(v) = p.request_timeout {
+            rule.setting_request_timeout.enabled = true;
+            rule.setting_request_timeout.value = v;
+        }
+        if let Some(v) = p.send_cookies {
+            rule.setting_send_cookies.enabled = true;
+            rule.setting_send_cookies.value = v;
+        }
+        if let Some(v) = p.store_cookies {
+            rule.setting_store_cookies.enabled = true;
+            rule.setting_store_cookies.value = v;
+        }
+        if let Some(v) = p.http_version {
+            rule.setting_http_version.enabled = true;
+            rule.setting_http_version.value =
+                v.parse().map_err(|e: yaak_models::error::Error| e.to_string())?;
+        }
+
+        to_json(&self.host.upsert_url_setting(&rule)?)
+    }
+
+    #[tool(
+        name = "delete_url_settings",
+        title = "Delete URL Settings",
+        description = "Delete a per-URL settings rule by ID (us_...)"
+    )]
+    async fn delete_url_settings(
+        &self,
+        Parameters(p): Parameters<DeleteUrlSettingParams>,
+    ) -> ToolResult {
+        let deleted = self.host.delete_url_setting(&p.id)?;
+        Ok(format!("Deleted: {} ({})", deleted.url_pattern, deleted.id))
+    }
+
+    #[tool(
+        name = "resolve_url_settings",
+        title = "Resolve URL Settings",
+        description = "Preview the matched URL settings rules and effective auth/headers/TLS/timeout/environment for a URL in a workspace"
+    )]
+    async fn resolve_url_settings(
+        &self,
+        Parameters(p): Parameters<ResolveUrlSettingsParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        to_json(&self.host.resolve_url_settings(&workspace.id, &p.url)?)
+    }
+
+    #[tool(
+        name = "list_request_formats",
+        title = "List Request Formats",
+        description = "List stored request/response format schemas across a workspace or all workspaces"
+    )]
+    async fn list_request_formats(
+        &self,
+        Parameters(p): Parameters<ListRequestFormatsParams>,
+    ) -> ToolResult {
+        to_json(&self.host.list_request_formats(
+            p.workspace_id.as_deref(),
+            p.method.as_deref(),
+            p.url_substring.as_deref(),
+        )?)
+    }
+
+    #[tool(
+        name = "get_request_format",
+        title = "Get Request Format",
+        description = "Fetch structured request format (URL template, path/query/header/body schemas, example body, response schema) by format ID (rf_...), request ID (rq_.../wr_...), or URL"
+    )]
+    async fn get_request_format(
+        &self,
+        Parameters(p): Parameters<GetRequestFormatParams>,
+    ) -> ToolResult {
+        if p.id.is_none() && p.url.is_none() {
+            return Err("Provide either `id` (rf_..., rq_..., wr_...) or `url`".to_string());
+        }
+        to_json(&self.host.get_request_format(
+            p.id.as_deref(),
+            p.workspace_id.as_deref(),
+            p.method.as_deref(),
+            p.url.as_deref(),
+        )?)
+    }
+
+    #[tool(
+        name = "upsert_request_format",
+        title = "Upsert Request Format",
+        description = "Create or update a structured request format specification (URL template, parameter/header/body JSON schemas, example body, response schema)"
+    )]
+    async fn upsert_request_format(
+        &self,
+        Parameters(p): Parameters<UpsertRequestFormatParams>,
+    ) -> ToolResult {
+        let fmt: RequestFormat = if let Some(id) = p.id.as_deref() {
+            let existing = self
+                .host
+                .get_request_format(Some(id), p.workspace_id.as_deref(), None, None)?
+                .into_iter()
+                .find(|f| f.id == id)
+                .ok_or_else(|| format!("Request format with ID {id} not found"))?;
+            merge(&existing, given_fields(&p))?
+        } else {
+            let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+            let url_template = p
+                .url_template
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "urlTemplate is required when creating a request format".to_string()
+                })?
+                .to_string();
+            let mut fields = given_fields(&p);
+            fields.insert("urlTemplate".into(), Value::String(url_template));
+            fields.entry("method".to_string()).or_insert_with(|| Value::String("GET".to_string()));
+            let mut created: RequestFormat = from_fields(fields)?;
+            created.workspace_id = workspace.id;
+            created
+        };
+        to_json(&self.host.upsert_request_format(&fmt)?)
+    }
+
+    #[tool(
+        name = "delete_request_format",
+        title = "Delete Request Format",
+        description = "Delete a request format specification by ID (rf_...)"
+    )]
+    async fn delete_request_format(
+        &self,
+        Parameters(p): Parameters<DeleteRequestFormatParams>,
+    ) -> ToolResult {
+        let deleted = self.host.delete_request_format(&p.id)?;
+        Ok(format!("Deleted: {} {} ({})", deleted.method, deleted.url_template, deleted.id))
     }
 }
 

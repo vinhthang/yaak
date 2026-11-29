@@ -3,22 +3,19 @@ use crate::error::Result;
 use crate::models::{ImportSourceResource, ImportSourceResourceIden};
 use sea_query::ExprTrait;
 use sea_query::Keyword::CurrentTimestamp;
-use sea_query::{Asterisk, Cond, Expr, OnConflict, Query, SqliteQueryBuilder};
-use sea_query_rusqlite::RusqliteBinder;
+use sea_query::{Asterisk, Cond, Expr, OnConflict, Query};
 
 impl<'a> ClientDb<'a> {
     pub fn list_import_source_resources(
         &self,
         import_source_id: &str,
     ) -> Result<Vec<ImportSourceResource>> {
-        let (sql, params) = Query::select()
+        let stmt = Query::select()
             .from(ImportSourceResourceIden::Table)
             .column(Asterisk)
             .cond_where(Expr::col(ImportSourceResourceIden::ImportSourceId).eq(import_source_id))
-            .build_rusqlite(SqliteQueryBuilder);
-        let mut stmt = self.conn().prepare(sql.as_str())?;
-        let items = stmt.query_map(&*params.as_params(), |row| row.try_into())?;
-        Ok(items.filter_map(|v| v.ok()).collect())
+            .to_owned();
+        Ok(self.ctx.query_many_with(&stmt, ImportSourceResource::from_db_row)?)
     }
 }
 
@@ -27,7 +24,7 @@ impl<'a> WriteDb<'a> {
         &self,
         resource: &ImportSourceResource,
     ) -> Result<ImportSourceResource> {
-        let (sql, params) = Query::insert()
+        let stmt = Query::insert()
             .into_table(ImportSourceResourceIden::Table)
             .columns([
                 ImportSourceResourceIden::CreatedAt,
@@ -61,11 +58,9 @@ impl<'a> WriteDb<'a> {
                 .to_owned(),
             )
             .returning_all()
-            .build_rusqlite(SqliteQueryBuilder);
+            .to_owned();
 
-        let mut stmt = self.conn().prepare(sql.as_str())?;
-        let m = stmt.query_row(&*params.as_params(), |row| row.try_into())?;
-        Ok(m)
+        Ok(self.ctx.insert_returning_one_with(&stmt, ImportSourceResource::from_db_row)?)
     }
 
     pub fn delete_import_source_resource(
@@ -73,24 +68,24 @@ impl<'a> WriteDb<'a> {
         import_source_id: &str,
         source_key: &str,
     ) -> Result<()> {
-        let (sql, params) = Query::delete()
+        let stmt = Query::delete()
             .from_table(ImportSourceResourceIden::Table)
             .cond_where(
                 Cond::all()
                     .add(Expr::col(ImportSourceResourceIden::ImportSourceId).eq(import_source_id))
                     .add(Expr::col(ImportSourceResourceIden::SourceKey).eq(source_key)),
             )
-            .build_rusqlite(SqliteQueryBuilder);
-        self.conn().execute(sql.as_str(), &*params.as_params())?;
+            .to_owned();
+        self.ctx.execute_delete(&stmt)?;
         Ok(())
     }
 
     pub fn delete_import_source_resources(&self, import_source_id: &str) -> Result<()> {
-        let (sql, params) = Query::delete()
+        let stmt = Query::delete()
             .from_table(ImportSourceResourceIden::Table)
             .cond_where(Expr::col(ImportSourceResourceIden::ImportSourceId).eq(import_source_id))
-            .build_rusqlite(SqliteQueryBuilder);
-        self.conn().execute(sql.as_str(), &*params.as_params())?;
+            .to_owned();
+        self.ctx.execute_delete(&stmt)?;
         Ok(())
     }
 }

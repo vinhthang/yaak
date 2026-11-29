@@ -22,8 +22,26 @@ impl<'a> ClientDb<'a> {
         &self,
         http_request: &HttpRequest,
     ) -> Result<(Option<String>, BTreeMap<String, Value>, String)> {
+        self.resolve_auth_for_http_request_with_urls(http_request, &[])
+    }
+
+    pub fn resolve_auth_for_http_request_with_urls(
+        &self,
+        http_request: &HttpRequest,
+        extra_urls: &[&str],
+    ) -> Result<(Option<String>, BTreeMap<String, Value>, String)> {
         if let Some(at) = http_request.authentication_type.clone() {
             return Ok((Some(at), http_request.authentication.clone(), http_request.id.clone()));
+        }
+
+        let mut candidates = Vec::with_capacity(1 + extra_urls.len());
+        candidates.push(http_request.url.as_str());
+        candidates.extend_from_slice(extra_urls);
+        let url_layer = self.resolve_url_settings_layer(&http_request.workspace_id, &candidates)?;
+        if let (Some(at), Some(source_id)) =
+            (url_layer.authentication_type, url_layer.auth_source_id)
+        {
+            return Ok((Some(at), url_layer.authentication, source_id));
         }
 
         if let Some(folder_id) = http_request.folder_id.clone() {
@@ -39,6 +57,14 @@ impl<'a> ClientDb<'a> {
         &self,
         http_request: &HttpRequest,
     ) -> Result<Vec<HttpRequestHeader>> {
+        self.resolve_headers_for_http_request_with_urls(http_request, &[])
+    }
+
+    pub fn resolve_headers_for_http_request_with_urls(
+        &self,
+        http_request: &HttpRequest,
+        extra_urls: &[&str],
+    ) -> Result<Vec<HttpRequestHeader>> {
         // Resolved headers should be from furthest to closest ancestor, to override logically.
         let mut headers = Vec::new();
 
@@ -52,12 +78,26 @@ impl<'a> ClientDb<'a> {
             headers.append(&mut workspace_headers);
         }
 
-        Ok(merge_headers(headers, http_request.headers.clone()))
+        let mut candidates = Vec::with_capacity(1 + extra_urls.len());
+        candidates.push(http_request.url.as_str());
+        candidates.extend_from_slice(extra_urls);
+        let url_layer = self.resolve_url_settings_layer(&http_request.workspace_id, &candidates)?;
+        let with_url_headers = merge_headers(headers, url_layer.headers);
+
+        Ok(merge_headers(with_url_headers, http_request.headers.clone()))
     }
 
     pub fn resolve_settings_for_http_request(
         &self,
         http_request: &HttpRequest,
+    ) -> Result<ResolvedHttpRequestSettings> {
+        self.resolve_settings_for_http_request_with_urls(http_request, &[])
+    }
+
+    pub fn resolve_settings_for_http_request_with_urls(
+        &self,
+        http_request: &HttpRequest,
+        extra_urls: &[&str],
     ) -> Result<ResolvedHttpRequestSettings> {
         let parent = if let Some(folder_id) = http_request.folder_id.clone() {
             let folder = self.get_folder(&folder_id)?;
@@ -66,6 +106,12 @@ impl<'a> ClientDb<'a> {
             let workspace = self.get_workspace(&http_request.workspace_id)?;
             self.resolve_settings_for_workspace(&workspace)
         };
+
+        let mut candidates = Vec::with_capacity(1 + extra_urls.len());
+        candidates.push(http_request.url.as_str());
+        candidates.extend_from_slice(extra_urls);
+        let matched = self.match_url_settings(&http_request.workspace_id, &candidates)?;
+        let parent = self.apply_url_settings_to_resolved(parent, &matched);
 
         Ok(ResolvedHttpRequestSettings {
             validate_certificates: if http_request.setting_validate_certificates.enabled {

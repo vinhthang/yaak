@@ -1,8 +1,8 @@
 use crate::client_db::{ClientDb, WriteDb};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::util::ModelPayload;
 use rusqlite::params;
-use rusqlite::types::Type;
+use yaak_database::DbRow;
 
 #[derive(Debug, Clone)]
 pub struct PersistedModelChange {
@@ -11,33 +11,57 @@ pub struct PersistedModelChange {
     pub payload: ModelPayload,
 }
 
+fn map_model_change_row(
+    row: &DbRow<'_>,
+) -> std::result::Result<PersistedModelChange, yaak_database::Error> {
+    let id: i64 = row.get(0)?;
+    let created_at: String = row.get(1)?;
+    let payload_raw: String = row.get(2)?;
+    let payload = serde_json::from_str::<ModelPayload>(&payload_raw)?;
+    Ok(PersistedModelChange { id, created_at, payload })
+}
+
 impl<'a> ClientDb<'a> {
     pub fn list_model_changes_after(
         &self,
         after_id: i64,
         limit: usize,
     ) -> Result<Vec<PersistedModelChange>> {
-        let mut stmt = self.conn().prepare(
-            r#"
-                SELECT id, created_at, payload
-                FROM model_changes
-                WHERE id > ?1
-                ORDER BY id ASC
-                LIMIT ?2
-            "#,
-        )?;
-
-        let items = stmt.query_map(params![after_id, limit as i64], |row| {
-            let id: i64 = row.get(0)?;
-            let created_at: String = row.get(1)?;
-            let payload_raw: String = row.get(2)?;
-            let payload = serde_json::from_str::<ModelPayload>(&payload_raw).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(e))
-            })?;
-            Ok(PersistedModelChange { id, created_at, payload })
-        })?;
-
-        Ok(items.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?)
+        let limit_i64 = limit as i64;
+        if self.conn().is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return Ok(self.conn().with_postgres_mut(|pg| {
+                let rows = pg.query(
+                    r#"
+                        SELECT id, created_at, payload
+                        FROM model_changes
+                        WHERE id > $1
+                        ORDER BY id ASC
+                        LIMIT $2
+                    "#,
+                    &[&after_id, &limit_i64],
+                )?;
+                rows.iter().map(|r| map_model_change_row(&DbRow::Postgres(r))).collect()
+            })?);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let mut stmt = self.conn().prepare(
+                r#"
+                    SELECT id, created_at, payload
+                    FROM model_changes
+                    WHERE id > ?1
+                    ORDER BY id ASC
+                    LIMIT ?2
+                "#,
+            )?;
+            let mut rows = stmt.query(params![after_id, limit_i64])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(map_model_change_row(&DbRow::Sqlite(row))?);
+            }
+            Ok(items)
+        }
     }
 
     pub fn list_model_changes_since(
@@ -46,52 +70,105 @@ impl<'a> ClientDb<'a> {
         since_id: i64,
         limit: usize,
     ) -> Result<Vec<PersistedModelChange>> {
-        let mut stmt = self.conn().prepare(
-            r#"
-                SELECT id, created_at, payload
-                FROM model_changes
-                WHERE created_at > ?1
-                   OR (created_at = ?1 AND id > ?2)
-                ORDER BY created_at ASC, id ASC
-                LIMIT ?3
-            "#,
-        )?;
-
-        let items = stmt.query_map(params![since_created_at, since_id, limit as i64], |row| {
-            let id: i64 = row.get(0)?;
-            let created_at: String = row.get(1)?;
-            let payload_raw: String = row.get(2)?;
-            let payload = serde_json::from_str::<ModelPayload>(&payload_raw).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(e))
-            })?;
-            Ok(PersistedModelChange { id, created_at, payload })
-        })?;
-
-        Ok(items.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?)
+        let limit_i64 = limit as i64;
+        if self.conn().is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return Ok(self.conn().with_postgres_mut(|pg| {
+                let rows = pg.query(
+                    r#"
+                        SELECT id, created_at, payload
+                        FROM model_changes
+                        WHERE created_at > $1
+                           OR (created_at = $1 AND id > $2)
+                        ORDER BY created_at ASC, id ASC
+                        LIMIT $3
+                    "#,
+                    &[&since_created_at, &since_id, &limit_i64],
+                )?;
+                rows.iter().map(|r| map_model_change_row(&DbRow::Postgres(r))).collect()
+            })?);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let mut stmt = self.conn().prepare(
+                r#"
+                    SELECT id, created_at, payload
+                    FROM model_changes
+                    WHERE created_at > ?1
+                       OR (created_at = ?1 AND id > ?2)
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT ?3
+                "#,
+            )?;
+            let mut rows = stmt.query(params![since_created_at, since_id, limit_i64])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(map_model_change_row(&DbRow::Sqlite(row))?);
+            }
+            Ok(items)
+        }
     }
 }
 
 impl<'a> WriteDb<'a> {
     pub fn prune_model_changes_older_than_days(&self, days: i64) -> Result<usize> {
-        let offset = format!("-{days} days");
-        Ok(self.conn().resolve().execute(
-            r#"
-                DELETE FROM model_changes
-                WHERE created_at < STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW', ?1)
-            "#,
-            params![offset],
-        )?)
+        if self.conn().is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return self
+                .conn()
+                .with_postgres_mut(|pg| {
+                    let count = pg.execute(
+                        r#"
+                            DELETE FROM model_changes
+                            WHERE created_at < to_char((NOW() AT TIME ZONE 'UTC') - ($1::bigint * INTERVAL '1 day'), 'YYYY-MM-DD HH24:MI:SS.MS')
+                        "#,
+                        &[&days],
+                    )?;
+                    Ok(count as usize)
+                })
+                .map_err(Error::from);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let offset = format!("-{days} days");
+            Ok(self.conn().resolve().execute(
+                r#"
+                    DELETE FROM model_changes
+                    WHERE created_at < STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW', ?1)
+                "#,
+                params![offset],
+            )?)
+        }
     }
 
     pub fn prune_model_changes_older_than_hours(&self, hours: i64) -> Result<usize> {
-        let offset = format!("-{hours} hours");
-        Ok(self.conn().resolve().execute(
-            r#"
-                DELETE FROM model_changes
-                WHERE created_at < STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW', ?1)
-            "#,
-            params![offset],
-        )?)
+        if self.conn().is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return self
+                .conn()
+                .with_postgres_mut(|pg| {
+                    let count = pg.execute(
+                        r#"
+                            DELETE FROM model_changes
+                            WHERE created_at < to_char((NOW() AT TIME ZONE 'UTC') - ($1::bigint * INTERVAL '1 hour'), 'YYYY-MM-DD HH24:MI:SS.MS')
+                        "#,
+                        &[&hours],
+                    )?;
+                    Ok(count as usize)
+                })
+                .map_err(Error::from);
+            #[cfg(target_arch = "wasm32")]
+            unreachable!()
+        } else {
+            let offset = format!("-{hours} hours");
+            Ok(self.conn().resolve().execute(
+                r#"
+                    DELETE FROM model_changes
+                    WHERE created_at < STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW', ?1)
+                "#,
+                params![offset],
+            )?)
+        }
     }
 }
 

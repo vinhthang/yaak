@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-use yaak_database::UpsertModelInfo;
+use yaak_database::{DbRow, UpsertModelInfo};
 use yaak_models::blob_manager::BlobManager;
 
 /// Which flows a listing or a HAR export covers: a search, and a page of it.
@@ -605,7 +605,7 @@ fn list_and_cursor(
     let mut flows = Vec::new();
     let mut rows = stmt.query(rusqlite::params_from_iter(params)).map_err(|e| e.to_string())?;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        flows.push(Flow::from_row(row).map_err(|e| e.to_string())?);
+        flows.push(Flow::from_row(&DbRow::Sqlite(row)).map_err(|e| e.to_string())?);
         if !terms.is_empty() {
             let values = (0..terms.len())
                 .map(|i| row.get::<_, Value>(format!("sort_{i}").as_str()).map(SortValue::from_sql))
@@ -1005,7 +1005,16 @@ pub fn find_in(conn: &rusqlite::Connection, flow_id: &str) -> Option<Flow> {
     conn.query_row(
         "SELECT rowid, * FROM flows WHERE id = ? AND rowid > ?",
         rusqlite::params![flow_id, clear_mark(conn)],
-        Flow::from_row,
+        |r| {
+            Flow::from_row(&DbRow::Sqlite(r)).map_err(|e| match e {
+                yaak_database::Error::SqlError(se) => se,
+                other => rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(other),
+                ),
+            })
+        },
     )
     .ok()
 }
