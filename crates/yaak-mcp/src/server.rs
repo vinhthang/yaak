@@ -1,5 +1,7 @@
 use crate::params::*;
-use crate::{HostResult, McpHost, SentHttpResponse, WorkspaceInfo};
+use crate::{
+    HostResult, McpHost, SentHttpResponse, WebsocketSendParams, WebsocketSession, WorkspaceInfo,
+};
 use base64::Engine as _;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -9,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
-use yaak_models::models::{Folder, HttpRequest};
+use yaak_models::models::{Folder, HttpRequest, WebsocketEventType, WebsocketRequest};
 use yaak_plugins::events::{Color, Icon, ShowToastRequest};
 
 type ToolResult = Result<String, String>;
@@ -82,9 +84,28 @@ impl<H: McpHost> YaakMcpServer<H> {
         };
         Err(match other_type {
             Some(kind) => format!(
-                "{id} is {kind}, and these tools only work with HTTP requests. Use the Yaak app or the `yaak request` CLI commands for it."
+                "{id} is {kind}, and these tools only work with HTTP requests. Use the `*_websocket_request` tools for WebSocket requests or the Yaak app for gRPC."
             ),
             None => format!("HTTP request with ID {id} not found"),
+        })
+    }
+
+    fn require_websocket_request(&self, id: &str) -> HostResult<WebsocketRequest> {
+        if let Some(request) = self.host.get_websocket_request(id)? {
+            return Ok(request);
+        }
+        let other_type = if id.starts_with("rq_") {
+            Some("an HTTP request")
+        } else if id.starts_with("gr_") {
+            Some("a gRPC request")
+        } else {
+            None
+        };
+        Err(match other_type {
+            Some(kind) => {
+                format!("{id} is {kind}, and these tools only work with WebSocket requests.")
+            }
+            None => format!("WebSocket request with ID {id} not found"),
         })
     }
 
@@ -357,6 +378,143 @@ impl<H: McpHost> YaakMcpServer<H> {
     }
 
     #[tool(
+        name = "list_websocket_requests",
+        title = "List WebSocket Requests",
+        description = "List all WebSocket requests in a workspace"
+    )]
+    async fn list_websocket_requests(
+        &self,
+        Parameters(p): Parameters<WorkspaceParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        to_json(&self.host.list_websocket_requests(&workspace.id)?)
+    }
+
+    #[tool(
+        name = "get_websocket_request",
+        title = "Get WebSocket Request",
+        description = "Get details of a specific WebSocket request by ID"
+    )]
+    async fn get_websocket_request(
+        &self,
+        Parameters(p): Parameters<GetWebsocketRequestParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let request = self.require_websocket_request(&p.id)?;
+        if request.workspace_id != workspace.id {
+            return Err(format!(
+                "WebSocket request {} does not belong to workspace {}",
+                p.id, workspace.id
+            ));
+        }
+        to_json(&request)
+    }
+
+    #[tool(
+        name = "create_websocket_request",
+        title = "Create WebSocket Request",
+        description = "Create a new WebSocket request"
+    )]
+    async fn create_websocket_request(
+        &self,
+        Parameters(p): Parameters<CreateWebsocketRequestParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let mut fields = Map::new();
+        fields.insert("name".into(), json!(""));
+        fields.insert("workspaceId".into(), json!(workspace.id));
+        fields.extend(given_fields(&p));
+        apply_validate_certificates(&mut fields, p.validate_certificates);
+        fields.insert("id".into(), json!(""));
+        let request: WebsocketRequest = from_fields(fields)?;
+        to_json(&self.host.upsert_websocket_request(&request)?)
+    }
+
+    #[tool(
+        name = "update_websocket_request",
+        title = "Update WebSocket Request",
+        description = "Update an existing WebSocket request"
+    )]
+    async fn update_websocket_request(
+        &self,
+        Parameters(p): Parameters<UpdateWebsocketRequestParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let existing = self.require_websocket_request(&p.id)?;
+        if existing.workspace_id != workspace.id {
+            return Err(format!(
+                "WebSocket request {} does not belong to workspace {}",
+                p.id, workspace.id
+            ));
+        }
+        let mut fields = given_fields(&p);
+        apply_validate_certificates(&mut fields, p.validate_certificates);
+        let request: WebsocketRequest = merge(&existing, fields)?;
+        to_json(&self.host.upsert_websocket_request(&request)?)
+    }
+
+    #[tool(
+        name = "delete_websocket_request",
+        title = "Delete WebSocket Request",
+        description = "Delete a WebSocket request by ID"
+    )]
+    async fn delete_websocket_request(
+        &self,
+        Parameters(p): Parameters<DeleteWebsocketRequestParams>,
+    ) -> ToolResult {
+        self.require_websocket_request(&p.id)?;
+        let request = self.host.delete_websocket_request(&p.id)?;
+        Ok(format!("Deleted: {} ({})", request.name, request.id))
+    }
+
+    #[tool(
+        name = "send_websocket_request",
+        title = "Send WebSocket Request",
+        description = "Connect to a saved WebSocket request, optionally send messages, collect bounded inbound frames, and close cleanly"
+    )]
+    async fn send_websocket_request(
+        &self,
+        Parameters(p): Parameters<SendWebsocketRequestParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let request = self.require_websocket_request(&p.id)?;
+        if request.workspace_id != workspace.id {
+            return Err(format!(
+                "WebSocket request {} does not belong to workspace {}",
+                p.id, workspace.id
+            ));
+        }
+        let session = self
+            .host
+            .send_websocket_request(
+                &workspace.id,
+                request,
+                WebsocketSendParams {
+                    environment_id: p.environment_id,
+                    messages: p.messages,
+                    max_messages: p.max_messages,
+                    receive_timeout_ms: p.receive_timeout_ms,
+                },
+            )
+            .await?;
+        to_json(&websocket_session_to_value(session, p.include_base64.unwrap_or(false))?)
+    }
+
+    #[tool(
+        name = "get_websocket_connection",
+        title = "Get WebSocket Connection",
+        description = "Get a stored WebSocket connection and its recorded events by connection ID (wc_...) or request ID (wr_... for latest connection)"
+    )]
+    async fn get_websocket_connection(
+        &self,
+        Parameters(p): Parameters<GetWebsocketConnectionParams>,
+    ) -> ToolResult {
+        let workspace = self.resolve_workspace(p.workspace_id.as_deref())?;
+        let session = self.host.get_websocket_connection(&workspace.id, &p.id)?;
+        to_json(&websocket_session_to_value(session, p.include_base64.unwrap_or(false))?)
+    }
+
+    #[tool(
         name = "list_folders",
         title = "List Folders",
         description = "List all folders in a workspace"
@@ -470,6 +628,78 @@ fn sent_response_to_value(sent: SentHttpResponse, include_base64: bool) -> HostR
 
 fn format_sent_response(sent: SentHttpResponse, include_base64: bool) -> ToolResult {
     to_json(&sent_response_to_value(sent, include_base64)?)
+}
+
+fn apply_validate_certificates(fields: &mut Map<String, Value>, validate: Option<bool>) {
+    if let Some(value) = validate {
+        fields.insert(
+            "settingValidateCertificates".into(),
+            json!({ "enabled": true, "value": value }),
+        );
+    }
+}
+
+fn websocket_session_to_value(
+    session: WebsocketSession,
+    include_base64: bool,
+) -> HostResult<Value> {
+    let mut conn = serde_json::to_value(session.connection).map_err(|e| e.to_string())?;
+    let events = session
+        .events
+        .into_iter()
+        .map(|mut ev| {
+            let bytes = std::mem::take(&mut ev.message);
+            let byte_len = bytes.len();
+            let is_binary_type = matches!(ev.message_type, WebsocketEventType::Binary);
+            let direction = if ev.is_server { "inbound" } else { "outbound" };
+            let mut obj = serde_json::to_value(&ev).map_err(|e| e.to_string())?;
+            if let Value::Object(map) = &mut obj {
+                map.remove("message");
+                map.insert("direction".into(), json!(direction));
+                map.insert("byteLength".into(), json!(byte_len));
+                let encoded = if include_base64 {
+                    Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+                } else {
+                    None
+                };
+                if is_binary_type {
+                    map.insert("binary".into(), Value::Bool(true));
+                    map.insert(
+                        "messageBase64".into(),
+                        Value::String(encoded.unwrap_or_else(|| {
+                            base64::engine::general_purpose::STANDARD.encode(&bytes)
+                        })),
+                    );
+                } else if !bytes.is_empty() {
+                    match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            map.insert("text".into(), Value::String(text));
+                            if let Some(b64) = encoded {
+                                map.insert("messageBase64".into(), Value::String(b64));
+                            }
+                        }
+                        Err(err) => {
+                            let raw = err.into_bytes();
+                            map.insert("binary".into(), Value::Bool(true));
+                            map.insert(
+                                "messageBase64".into(),
+                                Value::String(encoded.unwrap_or_else(|| {
+                                    base64::engine::general_purpose::STANDARD.encode(&raw)
+                                })),
+                            );
+                        }
+                    }
+                } else if let Some(b64) = encoded {
+                    map.insert("messageBase64".into(), Value::String(b64));
+                }
+            }
+            Ok(obj)
+        })
+        .collect::<HostResult<Vec<Value>>>()?;
+    if let Value::Object(map) = &mut conn {
+        map.insert("events".into(), Value::Array(events));
+    }
+    Ok(conn)
 }
 
 fn to_json<T: Serialize>(value: &T) -> ToolResult {

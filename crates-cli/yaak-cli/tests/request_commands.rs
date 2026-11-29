@@ -276,18 +276,55 @@ fn request_send_grpc_returns_explicit_nyi_error() {
 }
 
 #[test]
-fn request_send_websocket_returns_explicit_nyi_error() {
+fn request_send_websocket_connects_and_receives_echo() {
+    use common::query_manager;
+    use futures_util::{SinkExt, StreamExt};
+    use yaak_models::models::WebsocketRequest;
+    use yaak_models::util::UpdateSource;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ws_url = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if msg.is_text() || msg.is_binary() {
+                        ws.send(msg).await.unwrap();
+                    } else if msg.is_close() {
+                        break;
+                    }
+                }
+            }
+        });
+        format!("ws://{addr}")
+    });
+
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let data_dir = temp_dir.path();
     seed_workspace(data_dir, "wk_test");
-    seed_websocket_request(data_dir, "wk_test", "wr_seed_nyi");
+    query_manager(data_dir)
+        .with_tx(|tx| {
+            tx.upsert_websocket_request(
+                &WebsocketRequest {
+                    id: "wr_cli_echo".into(),
+                    workspace_id: "wk_test".into(),
+                    name: "CLI Echo".into(),
+                    url: ws_url,
+                    message: "hello cli ws".into(),
+                    ..Default::default()
+                },
+                &UpdateSource::Sync,
+            )
+        })
+        .unwrap();
 
     cli_cmd(data_dir)
-        .args(["request", "send", "wr_seed_nyi"])
+        .args(["request", "send", "wr_cli_echo"])
         .assert()
-        .failure()
-        .code(1)
-        .stderr(contains("WebSocket request send is not implemented yet in yaak-cli"));
+        .success()
+        .stdout(contains("hello cli ws"));
 }
 
 /// QA sweep bug 1: `request list`, `show`, `update` and `delete` were HTTP-only, so gRPC and

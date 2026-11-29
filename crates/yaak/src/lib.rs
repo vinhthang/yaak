@@ -4,6 +4,7 @@ mod import_templates;
 pub mod plugin_events;
 pub mod response_body;
 pub mod send;
+pub mod ws;
 
 pub use error::Error;
 pub type Result<T> = error::Result<T>;

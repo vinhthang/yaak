@@ -214,6 +214,147 @@ pub struct DeleteHttpRequestParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct GetWebsocketRequestParams {
+    #[schemars(description = "The WebSocket request ID (wr_...)")]
+    pub id: String,
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWebsocketRequestParams {
+    #[serde(skip_serializing)]
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[schemars(description = "WebSocket request name (empty string to auto-generate from URL)")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[schemars(description = "WebSocket URL (ws:// or wss://)")]
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Default message payload to send on connect")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Parent folder ID")]
+    pub folder_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Request description")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Sort priority for ordering")]
+    pub sort_priority: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Handshake request headers")]
+    pub headers: Option<Vec<Pair>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "URL path/query parameters")]
+    pub url_parameters: Option<Vec<Pair>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = AUTHENTICATION_TYPE)]
+    pub authentication_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = AUTHENTICATION)]
+    pub authentication: Option<Map<String, Value>>,
+    #[serde(skip_serializing)]
+    #[schemars(
+        description = "Whether to validate TLS certificates for wss:// (default inherits workspace setting)"
+    )]
+    pub validate_certificates: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWebsocketRequestParams {
+    #[serde(skip_serializing)]
+    #[schemars(description = "WebSocket request ID to update (wr_...)")]
+    pub id: String,
+    #[serde(skip_serializing)]
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "WebSocket request name")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "WebSocket URL (ws:// or wss://)")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Default message payload to send on connect")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Parent folder ID")]
+    pub folder_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Request description")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Sort priority for ordering")]
+    pub sort_priority: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Handshake request headers")]
+    pub headers: Option<Vec<Pair>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "URL path/query parameters")]
+    pub url_parameters: Option<Vec<Pair>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = AUTHENTICATION_TYPE)]
+    pub authentication_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = AUTHENTICATION)]
+    pub authentication: Option<Map<String, Value>>,
+    #[serde(skip_serializing)]
+    #[schemars(description = "Whether to validate TLS certificates for wss://")]
+    pub validate_certificates: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteWebsocketRequestParams {
+    #[schemars(description = "WebSocket request ID to delete (wr_...)")]
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SendWebsocketRequestParams {
+    #[schemars(description = "WebSocket request ID to connect and send (wr_...)")]
+    pub id: String,
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[schemars(
+        description = "Environment ID for this send only; defaults to the active environment"
+    )]
+    pub environment_id: Option<String>,
+    #[schemars(
+        description = "Optional ordered list of messages to send after connecting; omit to send the request's saved message if non-empty"
+    )]
+    pub messages: Option<Vec<String>>,
+    #[schemars(
+        description = "Maximum number of inbound Text/Binary frames to collect before closing (default: sent message count, or 10 if none sent)"
+    )]
+    pub max_messages: Option<usize>,
+    #[schemars(
+        description = "Timeout in milliseconds to wait for inbound frames before closing (default: 3000, max: 60000)"
+    )]
+    pub receive_timeout_ms: Option<u64>,
+    #[schemars(description = "Include base64-encoded event payloads in messageBase64")]
+    pub include_base64: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWebsocketConnectionParams {
+    #[schemars(
+        description = "A WebSocket connection ID (wc_...) or WebSocket request ID (wr_...) for its latest connection"
+    )]
+    pub id: String,
+    #[schemars(description = WORKSPACE_ID)]
+    pub workspace_id: Option<String>,
+    #[schemars(description = "Include base64-encoded event payloads in messageBase64")]
+    pub include_base64: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct GetFolderParams {
     #[schemars(description = "The folder ID")]
     pub id: String,

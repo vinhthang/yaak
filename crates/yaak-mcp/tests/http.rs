@@ -1,7 +1,10 @@
 use reqwest::StatusCode;
 use std::sync::Arc;
-use yaak_mcp::{EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WorkspaceInfo};
-use yaak_models::models::{Environment, Folder, HttpRequest};
+use yaak_mcp::{
+    EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WebsocketSendParams,
+    WebsocketSession, WorkspaceInfo,
+};
+use yaak_models::models::{Environment, Folder, HttpRequest, WebsocketRequest};
 use yaak_plugins::events::ShowToastRequest;
 
 struct EmptyHost;
@@ -56,6 +59,29 @@ impl McpHost for EmptyHost {
         Err("missing".into())
     }
     fn get_http_response(&self, _: &str, _: &str) -> HostResult<SentHttpResponse> {
+        Err("missing".into())
+    }
+    fn list_websocket_requests(&self, _: &str) -> HostResult<Vec<WebsocketRequest>> {
+        Ok(Vec::new())
+    }
+    fn get_websocket_request(&self, _: &str) -> HostResult<Option<WebsocketRequest>> {
+        Ok(None)
+    }
+    fn upsert_websocket_request(&self, r: &WebsocketRequest) -> HostResult<WebsocketRequest> {
+        Ok(r.clone())
+    }
+    fn delete_websocket_request(&self, _: &str) -> HostResult<WebsocketRequest> {
+        Err("missing".into())
+    }
+    async fn send_websocket_request(
+        &self,
+        _: &str,
+        _: WebsocketRequest,
+        _: WebsocketSendParams,
+    ) -> HostResult<WebsocketSession> {
+        Err("missing".into())
+    }
+    fn get_websocket_connection(&self, _: &str, _: &str) -> HostResult<WebsocketSession> {
         Err("missing".into())
     }
     fn show_toast(&self, _: ShowToastRequest) -> HostResult<()> {
