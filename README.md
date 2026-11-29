@@ -63,6 +63,39 @@ Register the binary in your MCP client configuration:
 }
 ```
 
+#### Docker MCP Server (`Dockerfile.mcp`)
+
+Run a persistent, shared Yaak MCP server in Docker (`yaak-data:/data` holds workspaces, environments, requests, and response history):
+
+```bash
+docker build -f Dockerfile.mcp -t yaak-mcp .
+docker run -d --name yaak-mcp -v yaak-data:/data yaak-mcp
+```
+
+Connect from a remote/local MCP client over `docker exec -i` stdio (zero exposed ports) or with `--http --host 0.0.0.0`:
+
+```json
+{
+  "mcpServers": {
+    "yaak": {
+      "command": "ssh",
+      "args": [
+        "-T",
+        "<docker-host>",
+        "docker",
+        "exec",
+        "-i",
+        "yaak-mcp",
+        "yaak",
+        "--data-dir",
+        "/data",
+        "mcp"
+      ]
+    }
+  }
+}
+```
+
 ## Install
 
 Download Yaak for macOS, Windows, or Linux from [yaak.app/download](https://yaak.app/download). Package managers and other install methods are in the [installation docs](https://yaak.app/docs/getting-started/installation).
