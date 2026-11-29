@@ -401,3 +401,139 @@ async fn mcp_http_generates_a_token() {
 
     child.kill().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_http_accepts_custom_host_and_stops_cleanly_on_sigterm() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let data_dir = temp_dir.path();
+    seed_workspace(data_dir, "wk_test");
+    let (mut child, url, token) =
+        spawn_http(data_dir, &["--host", "0.0.0.0", "--token", "t0k"]).await;
+    assert!(url.starts_with("http://0.0.0.0:"), "{url}");
+    let connect_url = url.replacen("http://0.0.0.0:", "http://127.0.0.1:", 1);
+
+    let client = reqwest::Client::new();
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+    });
+    let (status, _, body) =
+        post(&client, &connect_url, Some(&format!("Bearer {token}")), None, initialize).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "initialize answered {body:?}");
+
+    let pid = child.id().expect("child should still be running");
+    let kill_status = std::process::Command::new("kill")
+        .args(["-s", "TERM", &pid.to_string()])
+        .status()
+        .expect("failed to invoke kill");
+    assert!(kill_status.success());
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .expect("server did not exit within 5s on SIGTERM")
+        .unwrap();
+    assert!(status.success(), "expected clean exit status on SIGTERM, got {status:?}");
+}
+
+async fn call_tool_json(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &'static str,
+    arguments: Value,
+) -> Value {
+    let Value::Object(arguments) = arguments else {
+        unreachable!()
+    };
+    let result =
+        client.call_tool(CallToolRequestParams::new(name).with_arguments(arguments)).await.unwrap();
+    assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
+    let text = result.content[0].as_text().unwrap().text.clone();
+    serde_json::from_str::<Value>(&text).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_concurrent_stdio_sessions_share_same_data_dir() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let data_dir = temp_dir.path();
+    seed_workspace(data_dir, "wk_test");
+    let server = TestHttpServer::spawn_ok("shared db ok");
+
+    let mut child1 = Command::new(env!("CARGO_BIN_EXE_yaak"))
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut child2 = Command::new(env!("CARGO_BIN_EXE_yaak"))
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let io1 = (child1.stdout.take().unwrap(), child1.stdin.take().unwrap());
+    let io2 = (child2.stdout.take().unwrap(), child2.stdin.take().unwrap());
+    let (res1, res2) = tokio::join!(().serve(io1), ().serve(io2));
+    let client1 = res1.expect("client1 failed to initialize");
+    let client2 = res2.expect("client2 failed to initialize");
+
+    let created = call_tool_json(
+        &client1,
+        "create_http_request",
+        json!({
+            "workspaceId": "wk_test",
+            "name": "Shared Check",
+            "method": "GET",
+            "url": server.url,
+        }),
+    )
+    .await;
+    let req_id = created["id"].as_str().expect("created id").to_string();
+
+    let listed =
+        call_tool_json(&client2, "list_http_requests", json!({ "workspaceId": "wk_test" })).await;
+    assert!(
+        listed.as_array().unwrap().iter().any(|r| r["id"] == req_id),
+        "client2 did not observe request created by client1: {listed}"
+    );
+
+    let sent = call_tool_json(&client2, "send_http_request", json!({ "id": req_id })).await;
+    assert_eq!(sent["status"], 200);
+    assert_eq!(sent["body"], "shared db ok");
+
+    // Verify vendored plugin runtime and plugins were actually extracted and preserved idempotently.
+    let runtime_main = data_dir.join("vendored/plugin-runtime/index.cjs");
+    let bearer_pkg = data_dir.join("vendored-plugins/auth-bearer/package.json");
+    assert!(runtime_main.is_file(), "missing extracted runtime at {}", runtime_main.display());
+    assert!(bearer_pkg.is_file(), "missing extracted plugin at {}", bearer_pkg.display());
+    let first_mtime = std::fs::metadata(&runtime_main).unwrap().modified().unwrap();
+
+    client1.cancel().await.unwrap();
+    client2.cancel().await.unwrap();
+    assert!(child1.wait().await.unwrap().success());
+    assert!(child2.wait().await.unwrap().success());
+
+    // A subsequent session sharing the same data_dir must not rewrite identical vendored assets.
+    let mut child3 = Command::new(env!("CARGO_BIN_EXE_yaak"))
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let io3 = (child3.stdout.take().unwrap(), child3.stdin.take().unwrap());
+    let client3 = ().serve(io3).await.expect("client3 failed to initialize");
+    let _ = call_tool_json(&client3, "list_workspaces", json!({})).await;
+    client3.cancel().await.unwrap();
+    assert!(child3.wait().await.unwrap().success());
+    let second_mtime = std::fs::metadata(&runtime_main).unwrap().modified().unwrap();
+    assert_eq!(first_mtime, second_mtime, "identical vendored runtime should not be rewritten");
+}

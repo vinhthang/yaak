@@ -99,9 +99,13 @@ pub enum Commands {
 
 #[derive(Args)]
 pub struct McpArgs {
-    /// Serve over HTTP on 127.0.0.1 instead of stdio, for agents that cannot run this command
+    /// Serve over HTTP instead of stdio, for agents that cannot run this command
     #[arg(long)]
     pub http: bool,
+
+    /// Interface IP address to listen on with --http (use 0.0.0.0 inside containers)
+    #[arg(long, default_value_t = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), requires = "http")]
+    pub host: std::net::IpAddr,
 
     /// Port to listen on with --http
     #[arg(long, default_value_t = yaak_mcp::http::DEFAULT_PORT, requires = "http")]

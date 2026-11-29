@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+# Persistent headless Yaak CLI + MCP server container (`yaak --data-dir /data mcp`).
+#
+#   docker build -f Dockerfile.mcp -t yaak-mcp .
+#   docker run -d --name yaak-mcp -v yaak-data:/data yaak-mcp
+#
+# Connect via SSH/Docker stdio (zero open ports):
+#   docker exec -i yaak-mcp yaak --data-dir /data mcp
+#
+# Or expose Streamable HTTP on port 64343:
+#   docker run -d --name yaak-mcp -p 64343:64343 -v yaak-data:/data yaak-mcp \
+#     yaak --data-dir /data mcp --http --host 0.0.0.0 --port 64343 --token <secret>
+
+FROM node:22-bookworm-slim AS assets
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git python3 make g++ ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY . .
+# `npm ci` runs `prepare` (`vp config`), which expects a git repository, while `.git` is
+# excluded by `.dockerignore`.
+RUN git init -q && git add -A \
+    && git -c user.email=build@yaak.app -c user.name=build commit -qm build
+ENV SKIP_WASM_BUILD=1
+RUN npm ci && npm run build && npm run vendor:vendor-plugins
+
+FROM rust:1-bookworm AS cli
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libssl-dev libdbus-1-dev protobuf-compiler && rm -rf /var/lib/apt/lists/*
+COPY . .
+COPY --from=assets /app/crates-tauri/yaak-app-client/vendored /app/crates-tauri/yaak-app-client/vendored
+RUN cargo build --release -p yaak-cli --bin yaak
+
+FROM node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 libdbus-1-3 tini && rm -rf /var/lib/apt/lists/*
+COPY --from=cli /app/target/release/yaak /usr/local/bin/yaak
+RUN mkdir -p /data && chown -R node:node /data
+USER node
+VOLUME ["/data"]
+EXPOSE 64343
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["yaak", "--data-dir", "/data", "mcp", "--http", "--host", "0.0.0.0", "--port", "64343"]

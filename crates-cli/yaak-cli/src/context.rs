@@ -160,12 +160,50 @@ fn prepare_embedded_plugin_runtime(data_dir: &Path) -> std::io::Result<PathBuf> 
     let runtime_dir = data_dir.join("vendored").join("plugin-runtime");
     fs::create_dir_all(&runtime_dir)?;
     let runtime_main = runtime_dir.join("index.cjs");
-    fs::write(&runtime_main, EMBEDDED_PLUGIN_RUNTIME)?;
+    write_if_changed_atomic(&runtime_main, EMBEDDED_PLUGIN_RUNTIME.as_bytes())?;
     Ok(runtime_main)
 }
 
 fn prepare_embedded_vendored_plugins(vendored_plugin_dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(vendored_plugin_dir)?;
-    EMBEDDED_VENDORED_PLUGINS.extract(vendored_plugin_dir)?;
+    extract_dir_idempotent(&EMBEDDED_VENDORED_PLUGINS, vendored_plugin_dir)
+}
+
+fn extract_dir_idempotent(dir: &Dir<'_>, dest: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dest)?;
+    for sub in dir.dirs() {
+        let Some(name) = sub.path().file_name() else {
+            continue;
+        };
+        extract_dir_idempotent(sub, &dest.join(name))?;
+    }
+    for file in dir.files() {
+        let Some(name) = file.path().file_name() else {
+            continue;
+        };
+        write_if_changed_atomic(&dest.join(name), file.contents())?;
+    }
     Ok(())
+}
+
+/// Skip rewriting identical files and atomically swap changed ones so concurrent CLI/MCP
+/// processes sharing a `--data-dir` never see half-written vendored assets.
+fn write_if_changed_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if fs::read(path).ok().as_deref() == Some(contents) {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        fs::write(&tmp_path, contents)?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }

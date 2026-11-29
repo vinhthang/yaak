@@ -2,7 +2,7 @@ use crate::cli::McpArgs;
 use crate::context::{CliContext, CliExecutionContext};
 use crate::plugin_events::SendContexts;
 use rand::RngExt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use yaak::send::{SendHttpRequestWithPluginsParams, send_http_request_with_plugins};
@@ -18,13 +18,17 @@ use yaak_plugins::manager::PluginManager;
 
 enum Transport {
     Stdio,
-    Http { port: u16, token: Option<String> },
+    Http {
+        host: IpAddr,
+        port: u16,
+        token: Option<String>,
+    },
 }
 
 impl From<McpArgs> for Transport {
     fn from(args: McpArgs) -> Self {
         if args.http {
-            Transport::Http { port: args.port, token: args.token }
+            Transport::Http { host: args.host, port: args.port, token: args.token }
         } else {
             Transport::Stdio
         }
@@ -50,7 +54,9 @@ pub async fn run(
     };
     let result = match Transport::from(args) {
         Transport::Stdio => yaak_mcp::serve_stdio(host).await,
-        Transport::Http { port, token } => serve_http(host, port, token).await,
+        Transport::Http { host: bind_host, port, token } => {
+            serve_http(host, bind_host, port, token).await
+        }
     };
     match result {
         Ok(()) => 0,
@@ -61,18 +67,42 @@ pub async fn run(
     }
 }
 
-async fn serve_http(host: CliMcpHost, port: u16, token: Option<String>) -> Result<(), String> {
+async fn serve_http(
+    host: CliMcpHost,
+    bind_host: IpAddr,
+    port: u16,
+    token: Option<String>,
+) -> Result<(), String> {
     let token = token.unwrap_or_else(generate_token);
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let addr = SocketAddr::from((bind_host, port));
     let server = yaak_mcp::http::serve(Arc::new(host), addr, token.clone())
         .await
         .map_err(|e| format!("Failed to start MCP server on {addr}: {e}"))?;
     eprintln!("Yaak MCP server listening on http://{}{}", server.addr, yaak_mcp::http::PATH);
     eprintln!("Token: {token}");
     eprintln!("Clients must send it as \"Authorization: Bearer <token>\". Press Ctrl+C to stop.");
-    tokio::signal::ctrl_c().await.map_err(|e| format!("Failed to wait for Ctrl+C: {e}"))?;
+    wait_for_shutdown_signal().await?;
     server.stop().await;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|e| format!("Failed to install SIGTERM handler: {e}"))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|e| format!("Failed to wait for Ctrl+C: {e}"))?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.map_err(|e| format!("Failed to wait for Ctrl+C: {e}"))
+    }
 }
 
 fn generate_token() -> String {
