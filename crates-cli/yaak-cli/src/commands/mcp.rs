@@ -6,11 +6,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use yaak::send::{SendHttpRequestWithPluginsParams, send_http_request_with_plugins};
+use yaak::ws::{SendWebsocketRequestWithPluginsParams, send_websocket_request_with_plugins};
 use yaak_crypto::manager::EncryptionManager;
 use yaak_http::manager::HttpConnectionManager;
-use yaak_mcp::{EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WorkspaceInfo};
+use yaak_mcp::{
+    EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WebsocketSendParams,
+    WebsocketSession, WorkspaceInfo,
+};
 use yaak_models::blob_manager::BlobManager;
-use yaak_models::models::{Environment, Folder, HttpRequest};
+use yaak_models::models::{Environment, Folder, HttpRequest, WebsocketRequest};
 use yaak_models::query_manager::QueryManager;
 use yaak_models::util::UpdateSource;
 use yaak_plugins::events::{PluginContext, ShowToastRequest};
@@ -142,6 +146,43 @@ impl Drop for SendContextGuard<'_> {
     }
 }
 
+impl CliMcpHost {
+    fn resolve_send_env_and_cookies(
+        &self,
+        workspace_id: &str,
+        request_workspace_id: &str,
+        environment_id: Option<String>,
+        kind: &str,
+    ) -> HostResult<(Option<String>, Option<String>)> {
+        let environment_id = match environment_id {
+            Some(environment_id) => {
+                if request_workspace_id != workspace_id {
+                    return Err(format!("{kind} does not belong to the selected workspace"));
+                }
+                let environment = self
+                    .query_manager
+                    .connect()
+                    .get_environment_for_workspace(request_workspace_id, &environment_id)
+                    .map_err(|e| e.to_string())?;
+                Some(environment.id)
+            }
+            None => self.active_environment_id(request_workspace_id)?,
+        };
+        let cookie_jar_id = match &self.cookie_jar_id {
+            Some(id) => Some(id.clone()),
+            None => self
+                .query_manager
+                .connect()
+                .list_cookie_jars(request_workspace_id)
+                .map_err(|e| format!("Failed to list cookie jars: {e}"))?
+                .into_iter()
+                .min_by_key(|jar| jar.created_at)
+                .map(|jar| jar.id),
+        };
+        Ok((environment_id, cookie_jar_id))
+    }
+}
+
 impl McpHost for CliMcpHost {
     fn list_workspaces(&self) -> HostResult<Vec<WorkspaceInfo>> {
         let workspaces =
@@ -264,31 +305,12 @@ impl McpHost for CliMcpHost {
         request: HttpRequest,
         environment_id: Option<String>,
     ) -> HostResult<SentHttpResponse> {
-        let environment_id = match environment_id {
-            Some(environment_id) => {
-                if request.workspace_id != workspace_id {
-                    return Err("HTTP request does not belong to the selected workspace".into());
-                }
-                let environment = self
-                    .query_manager
-                    .connect()
-                    .get_environment_for_workspace(&request.workspace_id, &environment_id)
-                    .map_err(|e| e.to_string())?;
-                Some(environment.id)
-            }
-            None => self.active_environment_id(&request.workspace_id)?,
-        };
-        let cookie_jar_id = match &self.cookie_jar_id {
-            Some(id) => Some(id.clone()),
-            None => self
-                .query_manager
-                .connect()
-                .list_cookie_jars(&request.workspace_id)
-                .map_err(|e| format!("Failed to list cookie jars: {e}"))?
-                .into_iter()
-                .min_by_key(|jar| jar.created_at)
-                .map(|jar| jar.id),
-        };
+        let (environment_id, cookie_jar_id) = self.resolve_send_env_and_cookies(
+            workspace_id,
+            &request.workspace_id,
+            environment_id,
+            "HTTP request",
+        )?;
         let plugin_context =
             PluginContext::new(Some("cli".to_string()), Some(request.workspace_id.clone()));
         let _send_context = SendContextGuard::new(
@@ -372,6 +394,111 @@ impl McpHost for CliMcpHost {
             None
         };
         Ok(SentHttpResponse { response, body })
+    }
+
+    fn list_websocket_requests(&self, workspace_id: &str) -> HostResult<Vec<WebsocketRequest>> {
+        self.query_manager
+            .connect()
+            .list_websocket_requests(workspace_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn get_websocket_request(&self, id: &str) -> HostResult<Option<WebsocketRequest>> {
+        Ok(self.query_manager.connect().get_websocket_request(id).ok())
+    }
+
+    fn upsert_websocket_request(&self, request: &WebsocketRequest) -> HostResult<WebsocketRequest> {
+        self.query_manager
+            .with_tx(|tx| tx.upsert_websocket_request(request, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to upsert WebSocket request: {e}"))
+    }
+
+    fn delete_websocket_request(&self, id: &str) -> HostResult<WebsocketRequest> {
+        self.query_manager
+            .with_tx(|tx| tx.delete_websocket_request_by_id(id, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to delete WebSocket request: {e}"))
+    }
+
+    async fn send_websocket_request(
+        &self,
+        workspace_id: &str,
+        request: WebsocketRequest,
+        params: WebsocketSendParams,
+    ) -> HostResult<WebsocketSession> {
+        let (environment_id, cookie_jar_id) = self.resolve_send_env_and_cookies(
+            workspace_id,
+            &request.workspace_id,
+            params.environment_id,
+            "WebSocket request",
+        )?;
+        let plugin_context =
+            PluginContext::new(Some("cli".to_string()), Some(request.workspace_id.clone()));
+        let _send_context = SendContextGuard::new(
+            &self.send_contexts,
+            &plugin_context.id,
+            CliExecutionContext {
+                request_id: Some(request.id.clone()),
+                workspace_id: Some(request.workspace_id.clone()),
+                environment_id: environment_id.clone(),
+                cookie_jar_id: cookie_jar_id.clone(),
+            },
+        );
+        let result = send_websocket_request_with_plugins(SendWebsocketRequestWithPluginsParams {
+            query_manager: &self.query_manager,
+            request,
+            environment_id: environment_id.as_deref(),
+            update_source: UpdateSource::Sync,
+            cookie_jar_id,
+            plugin_manager: self.plugin_manager.clone(),
+            encryption_manager: self.encryption_manager.clone(),
+            plugin_context: &plugin_context,
+            messages: params.messages,
+            max_messages: params.max_messages,
+            receive_timeout_ms: params.receive_timeout_ms,
+        })
+        .await?;
+        Ok(WebsocketSession { connection: result.connection, events: result.events })
+    }
+
+    fn get_websocket_connection(
+        &self,
+        workspace_id: &str,
+        id: &str,
+    ) -> HostResult<WebsocketSession> {
+        let db = self.query_manager.connect();
+        let connection = if let Ok(conn) = db.get_websocket_connection(id) {
+            if conn.workspace_id != workspace_id {
+                return Err(format!(
+                    "WebSocket connection {id} does not belong to workspace {workspace_id}"
+                ));
+            }
+            conn
+        } else if let Ok(req) = db.get_websocket_request(id) {
+            if req.workspace_id != workspace_id {
+                return Err(format!(
+                    "WebSocket request {id} does not belong to workspace {workspace_id}"
+                ));
+            }
+            let mut conns = db
+                .list_websocket_connections_for_request(&req.id)
+                .map_err(|e| format!("Failed to list WebSocket connections: {e}"))?;
+            conns.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+            conns
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("WebSocket request {} has no connections yet", req.id))?
+        } else if id.starts_with("rq_") || id.starts_with("rs_") {
+            return Err(format!(
+                "{id} is an HTTP request/response, and get_websocket_connection only works with WebSocket connections or requests."
+            ));
+        } else {
+            return Err(format!("No WebSocket connection or request with ID {id} found"));
+        };
+        let mut events = db
+            .list_websocket_events(&connection.id)
+            .map_err(|e| format!("Failed to list WebSocket events: {e}"))?;
+        events.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        Ok(WebsocketSession { connection, events })
     }
 
     fn show_toast(&self, toast: ShowToastRequest) -> HostResult<()> {
@@ -617,23 +744,30 @@ mod tests {
             [
                 "create_folder",
                 "create_http_request",
+                "create_websocket_request",
                 "delete_folder",
                 "delete_http_request",
+                "delete_websocket_request",
                 "get_environment",
                 "get_environment_id",
                 "get_folder",
                 "get_http_request",
                 "get_response_body",
+                "get_websocket_connection",
+                "get_websocket_request",
                 "get_workspace_id",
                 "list_environments",
                 "list_folders",
                 "list_http_requests",
+                "list_websocket_requests",
                 "list_workspaces",
                 "send_http_batch",
                 "send_http_request",
+                "send_websocket_request",
                 "show_toast",
                 "update_folder",
                 "update_http_request",
+                "update_websocket_request",
             ]
         );
         let send = tools.iter().find(|t| t.name == "send_http_request").unwrap();
@@ -971,7 +1105,7 @@ mod tests {
             "HTTP request with ID rq_bogus not found"
         );
         let expected = format!(
-            "{} is a WebSocket request, and these tools only work with HTTP requests. Use the Yaak app or the `yaak request` CLI commands for it.",
+            "{} is a WebSocket request, and these tools only work with HTTP requests. Use the `*_websocket_request` tools for WebSocket requests or the Yaak app for gRPC.",
             websocket.id
         );
         assert_eq!(fx.err("get_http_request", json!({ "id": websocket.id })).await, expected);
@@ -1280,6 +1414,164 @@ mod tests {
             .await;
         assert!(ws_err.contains("WebSocket request"), "{ws_err}");
         assert!(hits.lock().await.is_empty());
+
+        fx.finish().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_crud_send_and_history() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let fx = Fixture::new(Some("a")).await;
+        let seen_headers = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_pongs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_url = format!("ws://{}/socket", listener.local_addr().unwrap());
+        {
+            let seen_headers = seen_headers.clone();
+            let seen_pongs = seen_pongs.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let seen_headers = seen_headers.clone();
+                    let seen_pongs = seen_pongs.clone();
+                    tokio::spawn(async move {
+                        let mut captured_env = String::new();
+                        let ws = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                if let Some(val) = req.headers().get("x-environment") {
+                                    captured_env = val.to_str().unwrap_or_default().to_string();
+                                }
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        seen_headers.lock().await.push(captured_env.clone());
+
+                        let (mut write, mut read) = ws.split();
+                        // Send a Ping right away; client must auto-Pong and NOT count it as a data message.
+                        write.send(Message::Ping(b"hb".to_vec().into())).await.unwrap();
+                        while let Some(Ok(msg)) = read.next().await {
+                            match msg {
+                                Message::Pong(_) => {
+                                    seen_pongs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                Message::Text(txt) => {
+                                    let reply = format!("echo:{captured_env}:{txt}");
+                                    write.send(Message::Text(reply.into())).await.unwrap();
+                                }
+                                Message::Binary(bin) => {
+                                    write.send(Message::Binary(bin)).await.unwrap();
+                                }
+                                Message::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // 1. Create + validateCertificates + List + Get + Update
+        let created = fx
+            .json(
+                "create_websocket_request",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "name": "Echo WS",
+                    "url": ws_url,
+                    "message": "hello ${[ marker ]}",
+                    "headers": [{ "name": "X-Environment", "value": "${[ marker ]}", "enabled": true }],
+                    "validateCertificates": false,
+                }),
+            )
+            .await;
+        let wr_id = created["id"].as_str().unwrap().to_string();
+        assert!(wr_id.starts_with("wr_"), "{created}");
+        assert_eq!(created["settingValidateCertificates"]["enabled"], true);
+        assert_eq!(created["settingValidateCertificates"]["value"], false);
+
+        let listed =
+            fx.json("list_websocket_requests", json!({ "workspaceId": fx.workspace_id })).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], wr_id);
+
+        let got = fx.json("get_websocket_request", json!({ "id": wr_id })).await;
+        assert_eq!(got["name"], "Echo WS");
+
+        let updated =
+            fx.json("update_websocket_request", json!({ "id": wr_id, "name": "Echo WS v2" })).await;
+        assert_eq!(updated["name"], "Echo WS v2");
+
+        // Guardrails: HTTP tools reject wr_, WebSocket tools reject rq_
+        let http_err = fx.err("send_http_request", json!({ "id": wr_id })).await;
+        assert!(http_err.contains("WebSocket"), "{http_err}");
+        let ws_type_err = fx.err("get_websocket_request", json!({ "id": fx.request_id })).await;
+        assert!(ws_type_err.contains("HTTP request"), "{ws_type_err}");
+
+        // 2. Send using saved message + active env ("a")
+        let s1 = fx
+            .json("send_websocket_request", json!({ "id": wr_id, "receiveTimeoutMs": 2000 }))
+            .await;
+        assert_eq!(s1["status"], 101, "{s1}");
+        assert_eq!(s1["state"], "closed", "{s1}");
+        let events1 = s1["events"].as_array().unwrap();
+        let inbound1: Vec<&Value> = events1
+            .iter()
+            .filter(|e| e["direction"] == "inbound" && e["messageType"] == "text")
+            .collect();
+        assert_eq!(inbound1.len(), 1, "{s1}");
+        assert_eq!(inbound1[0]["text"], "echo:a:hello a");
+        assert!(seen_pongs.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        // 3. Send explicit messages list + override environment ("b") + maxMessages cap
+        let s2 = fx
+            .json(
+                "send_websocket_request",
+                json!({
+                    "id": wr_id,
+                    "environmentId": fx.environments[2],
+                    "messages": ["one-${[ marker ]}", "two-${[ marker ]}"],
+                    "maxMessages": 2,
+                    "receiveTimeoutMs": 2000,
+                    "includeBase64": true,
+                }),
+            )
+            .await;
+        assert_eq!(s2["status"], 101, "{s2}");
+        let wc2_id = s2["id"].as_str().unwrap().to_string();
+        let inbound2: Vec<&str> = s2["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["direction"] == "inbound" && e["messageType"] == "text")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        assert_eq!(inbound2, vec!["echo:b:one-b", "echo:b:two-b"]);
+        assert!(s2["events"].as_array().unwrap().iter().any(|e| e["messageBase64"].is_string()));
+
+        // Verify handshake headers saw both "a" and "b"
+        assert_eq!(*seen_headers.lock().await, vec!["a".to_string(), "b".to_string()]);
+
+        // 4. get_websocket_connection works by both wr_ (latest) and wc_
+        let by_wr = fx.json("get_websocket_connection", json!({ "id": wr_id })).await;
+        assert_eq!(by_wr["id"], wc2_id);
+        let by_wc = fx.json("get_websocket_connection", json!({ "id": wc2_id })).await;
+        assert_eq!(
+            by_wc["events"].as_array().unwrap().len(),
+            s2["events"].as_array().unwrap().len()
+        );
+
+        // 5. Delete cleans up
+        let del = fx.ok("delete_websocket_request", json!({ "id": wr_id })).await;
+        assert!(del.contains(&wr_id), "{del}");
+        let empty =
+            fx.json("list_websocket_requests", json!({ "workspaceId": fx.workspace_id })).await;
+        assert_eq!(empty.as_array().unwrap().len(), 0);
 
         fx.finish().await;
     }

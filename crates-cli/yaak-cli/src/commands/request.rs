@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use tokio::sync::mpsc;
 use yaak::send::{SendHttpRequestByIdWithPluginsParams, send_http_request_by_id_with_plugins};
+use yaak::ws::{SendWebsocketRequestWithPluginsParams, send_websocket_request_with_plugins};
 use yaak_http::sender::HttpResponseEvent as SenderHttpResponseEvent;
 use yaak_models::models::{GrpcRequest, HttpRequest, WebsocketRequest};
 use yaak_models::queries::any_request::AnyRequest;
@@ -618,8 +619,43 @@ pub async fn send_request_by_id(
         AnyRequest::GrpcRequest(_) => {
             Err("gRPC request send is not implemented yet in yaak-cli".to_string())
         }
-        AnyRequest::WebsocketRequest(_) => {
-            Err("WebSocket request send is not implemented yet in yaak-cli".to_string())
+        AnyRequest::WebsocketRequest(ws_request) => {
+            let cookie_jar_id =
+                resolve_cookie_jar_id(ctx, &ws_request.workspace_id, cookie_jar_id)?;
+            let plugin_context =
+                PluginContext::new(Some("cli".to_string()), Some(ws_request.workspace_id.clone()));
+            let session =
+                send_websocket_request_with_plugins(SendWebsocketRequestWithPluginsParams {
+                    query_manager: ctx.query_manager(),
+                    request: ws_request,
+                    environment_id: environment,
+                    update_source: UpdateSource::Sync,
+                    cookie_jar_id,
+                    plugin_manager: ctx.plugin_manager(),
+                    encryption_manager: ctx.encryption_manager.clone(),
+                    plugin_context: &plugin_context,
+                    messages: None,
+                    max_messages: None,
+                    receive_timeout_ms: None,
+                })
+                .await?;
+            if let Some(error) = session.connection.error {
+                return Err(error);
+            }
+            for event in &session.events {
+                if event.is_server
+                    && matches!(
+                        event.message_type,
+                        yaak_models::models::WebsocketEventType::Text
+                            | yaak_models::models::WebsocketEventType::Binary
+                    )
+                {
+                    if let Ok(text) = std::str::from_utf8(&event.message) {
+                        println!("{text}");
+                    }
+                }
+            }
+            Ok(())
         }
     }
 }

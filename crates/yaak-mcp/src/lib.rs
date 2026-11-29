@@ -8,12 +8,29 @@ mod server;
 
 use serde::Serialize;
 use std::future::Future;
-use yaak_models::models::{Environment, Folder, HttpRequest, HttpResponse};
+use yaak_models::models::{
+    Environment, Folder, HttpRequest, HttpResponse, WebsocketConnection, WebsocketEvent,
+    WebsocketRequest,
+};
 use yaak_plugins::events::ShowToastRequest;
 
 pub use server::YaakMcpServer;
 
 pub type HostResult<T> = Result<T, String>;
+
+#[derive(Debug, Clone, Default)]
+pub struct WebsocketSendParams {
+    pub environment_id: Option<String>,
+    pub messages: Option<Vec<String>>,
+    pub max_messages: Option<usize>,
+    pub receive_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebsocketSession {
+    pub connection: WebsocketConnection,
+    pub events: Vec<WebsocketEvent>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceInfo {
@@ -79,6 +96,24 @@ pub trait McpHost: Send + Sync + 'static {
     /// Retrieve a stored HTTP response and its body bytes by response ID or
     /// HTTP request ID (resolving the latest stored response for that request).
     fn get_http_response(&self, workspace_id: &str, id: &str) -> HostResult<SentHttpResponse>;
+
+    fn list_websocket_requests(&self, workspace_id: &str) -> HostResult<Vec<WebsocketRequest>>;
+    fn get_websocket_request(&self, id: &str) -> HostResult<Option<WebsocketRequest>>;
+    fn upsert_websocket_request(&self, request: &WebsocketRequest) -> HostResult<WebsocketRequest>;
+    fn delete_websocket_request(&self, id: &str) -> HostResult<WebsocketRequest>;
+
+    fn send_websocket_request(
+        &self,
+        workspace_id: &str,
+        request: WebsocketRequest,
+        params: WebsocketSendParams,
+    ) -> impl Future<Output = HostResult<WebsocketSession>> + Send;
+
+    fn get_websocket_connection(
+        &self,
+        workspace_id: &str,
+        id: &str,
+    ) -> HostResult<WebsocketSession>;
 
     fn show_toast(&self, toast: ShowToastRequest) -> HostResult<()>;
 }
