@@ -7,7 +7,6 @@ use crate::models::HttpRequestIden::{
 };
 use crate::util::generate_prefixed_id;
 use chrono::{NaiveDateTime, Utc};
-use rusqlite::Row;
 use schemars::JsonSchema;
 use sea_query::Order::Desc;
 use sea_query::{IntoColumnRef, IntoIden, IntoTableRef, Order, SimpleExpr, enum_def};
@@ -18,6 +17,7 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
 use ts_rs::TS;
+use yaak_database::DbRow;
 use yaak_database::{Result as DbResult, UpdateSource};
 pub use yaak_database::{UpsertModelInfo, upsert_date};
 
@@ -476,7 +476,7 @@ impl UpsertModelInfo for Settings {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -639,7 +639,7 @@ impl UpsertModelInfo for Workspace {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -735,7 +735,7 @@ impl UpsertModelInfo for WorkspaceMeta {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -952,7 +952,7 @@ impl UpsertModelInfo for CookieJar {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -1050,7 +1050,7 @@ impl UpsertModelInfo for Environment {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -1244,7 +1244,7 @@ impl UpsertModelInfo for Folder {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -1466,7 +1466,7 @@ impl UpsertModelInfo for HttpRequest {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self> {
         let url_parameters: String = row.get("url_parameters")?;
         let body: String = row.get("body")?;
         let authentication: String = row.get("authentication")?;
@@ -1597,7 +1597,7 @@ impl UpsertModelInfo for WebsocketConnection {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -1767,7 +1767,7 @@ impl UpsertModelInfo for WebsocketRequest {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -1890,7 +1890,7 @@ impl UpsertModelInfo for WebsocketEvent {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2043,7 +2043,7 @@ impl UpsertModelInfo for HttpResponse {
         ]
     }
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self>
+    fn from_row(r: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2072,7 +2072,7 @@ impl UpsertModelInfo for HttpResponse {
             headers: serde_json::from_str(headers.as_str()).unwrap_or_default(),
             request_content_length: r.get("request_content_length").unwrap_or_default(),
             request_headers: serde_json::from_str(
-                r.get::<_, String>("request_headers").unwrap_or_default().as_str(),
+                r.get::<String>("request_headers").unwrap_or_default().as_str(),
             )
             .unwrap_or_default(),
         })
@@ -2218,7 +2218,7 @@ impl UpsertModelInfo for HttpResponseEvent {
         ]
     }
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self>
+    fn from_row(r: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2306,7 +2306,7 @@ impl UpsertModelInfo for GraphQlIntrospection {
         ]
     }
 
-    fn from_row(r: &Row) -> rusqlite::Result<Self>
+    fn from_row(r: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2451,7 +2451,7 @@ impl UpsertModelInfo for GrpcRequest {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2578,7 +2578,7 @@ impl UpsertModelInfo for GrpcConnection {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2693,7 +2693,7 @@ impl UpsertModelInfo for GrpcEvent {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2821,7 +2821,7 @@ impl UpsertModelInfo for Plugin {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2834,7 +2834,7 @@ impl UpsertModelInfo for Plugin {
             url: row.get("url")?,
             directory: row.get("directory")?,
             enabled: row.get("enabled")?,
-            source: PluginSource::from_str(row.get::<_, String>("source")?.as_str()).unwrap(),
+            source: PluginSource::from_str(row.get::<String>("source")?.as_str()).unwrap(),
         })
     }
 }
@@ -2906,7 +2906,7 @@ impl UpsertModelInfo for SyncState {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -2980,7 +2980,7 @@ impl UpsertModelInfo for KeyValue {
         vec![KeyValueIden::UpdatedAt, KeyValueIden::Value]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -3011,10 +3011,8 @@ pub struct PluginKeyValue {
     pub value: String,
 }
 
-impl<'s> TryFrom<&Row<'s>> for PluginKeyValue {
-    type Error = rusqlite::Error;
-
-    fn try_from(r: &Row<'s>) -> std::result::Result<Self, Self::Error> {
+impl PluginKeyValue {
+    pub fn from_db_row(r: &DbRow<'_>) -> DbResult<Self> {
         Ok(Self {
             model: r.get("model")?,
             created_at: r.get("created_at")?,
@@ -3091,7 +3089,7 @@ impl UpsertModelInfo for ImportSource {
         ]
     }
 
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
     where
         Self: Sized,
     {
@@ -3130,10 +3128,8 @@ pub struct ImportSourceResource {
     pub content_hash: Option<String>,
 }
 
-impl<'s> TryFrom<&Row<'s>> for ImportSourceResource {
-    type Error = rusqlite::Error;
-
-    fn try_from(r: &Row<'s>) -> std::result::Result<Self, Self::Error> {
+impl ImportSourceResource {
+    pub fn from_db_row(r: &DbRow<'_>) -> DbResult<Self> {
         Ok(Self {
             model: r.get("model")?,
             created_at: r.get("created_at")?,
@@ -3143,6 +3139,418 @@ impl<'s> TryFrom<&Row<'s>> for ImportSourceResource {
             model_type: r.get("model_type")?,
             model_id: r.get("model_id")?,
             content_hash: r.get("content_hash")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export, export_to = "gen_models.ts")]
+#[enum_def(table_name = "website_collections")]
+pub struct WebsiteCollection {
+    #[ts(type = "\"website_collection\"")]
+    pub model: String,
+    pub id: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub workspace_id: String,
+    pub domain_pattern: String,
+    pub base_url: String,
+    pub site_name: String,
+    pub default_environment_id: Option<String>,
+    pub description: String,
+}
+
+impl Default for WebsiteCollection {
+    fn default() -> Self {
+        Self {
+            model: "website_collection".to_string(),
+            id: String::new(),
+            created_at: NaiveDateTime::default(),
+            updated_at: NaiveDateTime::default(),
+            workspace_id: String::new(),
+            domain_pattern: String::new(),
+            base_url: String::new(),
+            site_name: String::new(),
+            default_environment_id: None,
+            description: String::new(),
+        }
+    }
+}
+
+impl UpsertModelInfo for WebsiteCollection {
+    fn table_name() -> impl IntoTableRef + IntoIden {
+        WebsiteCollectionIden::Table
+    }
+
+    fn id_column() -> impl IntoIden + Eq + Clone {
+        WebsiteCollectionIden::Id
+    }
+
+    fn generate_id() -> String {
+        generate_prefixed_id("ws")
+    }
+
+    fn order_by() -> (impl IntoColumnRef, Order) {
+        (WebsiteCollectionIden::CreatedAt, Desc)
+    }
+
+    fn get_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn insert_values(
+        self,
+        source: &UpdateSource,
+    ) -> DbResult<Vec<(impl IntoIden + Eq, impl Into<SimpleExpr>)>> {
+        use WebsiteCollectionIden::*;
+        Ok(vec![
+            (CreatedAt, upsert_date(source, self.created_at)),
+            (UpdatedAt, upsert_date(source, self.updated_at)),
+            (WorkspaceId, self.workspace_id.into()),
+            (DomainPattern, self.domain_pattern.trim().to_string().into()),
+            (BaseUrl, self.base_url.trim().to_string().into()),
+            (SiteName, self.site_name.trim().to_string().into()),
+            (DefaultEnvironmentId, self.default_environment_id.into()),
+            (Description, self.description.into()),
+        ])
+    }
+
+    fn update_columns() -> Vec<impl IntoIden> {
+        vec![
+            WebsiteCollectionIden::UpdatedAt,
+            WebsiteCollectionIden::WorkspaceId,
+            WebsiteCollectionIden::DomainPattern,
+            WebsiteCollectionIden::BaseUrl,
+            WebsiteCollectionIden::SiteName,
+            WebsiteCollectionIden::DefaultEnvironmentId,
+            WebsiteCollectionIden::Description,
+        ]
+    }
+
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
+    where
+        Self: Sized,
+    {
+        Ok(Self {
+            id: row.get("id")?,
+            model: row.get("model")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+            workspace_id: row.get("workspace_id")?,
+            domain_pattern: row.get("domain_pattern")?,
+            base_url: row.get("base_url")?,
+            site_name: row.get("site_name")?,
+            default_environment_id: row.get("default_environment_id")?,
+            description: row.get("description")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export, export_to = "gen_models.ts")]
+#[enum_def(table_name = "url_settings")]
+pub struct UrlSetting {
+    #[ts(type = "\"url_setting\"")]
+    pub model: String,
+    pub id: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub workspace_id: String,
+    pub url_pattern: String,
+    pub enabled: bool,
+    #[ts(type = "Record<string, any>")]
+    pub authentication: BTreeMap<String, Value>,
+    pub authentication_type: Option<String>,
+    pub headers: Vec<HttpRequestHeader>,
+    pub setting_validate_certificates: InheritedBoolSetting,
+    pub setting_follow_redirects: InheritedBoolSetting,
+    pub setting_request_timeout: InheritedIntSetting,
+    pub setting_send_cookies: InheritedBoolSetting,
+    pub setting_store_cookies: InheritedBoolSetting,
+    pub setting_http_version: InheritedHttpVersionSetting,
+    pub default_environment_id: Option<String>,
+    pub description: String,
+}
+
+impl Default for UrlSetting {
+    fn default() -> Self {
+        Self {
+            model: "url_setting".to_string(),
+            id: String::new(),
+            created_at: NaiveDateTime::default(),
+            updated_at: NaiveDateTime::default(),
+            workspace_id: String::new(),
+            url_pattern: String::new(),
+            enabled: true,
+            authentication: BTreeMap::new(),
+            authentication_type: None,
+            headers: Vec::new(),
+            setting_validate_certificates: InheritedBoolSetting::default(),
+            setting_follow_redirects: InheritedBoolSetting::default(),
+            setting_request_timeout: InheritedIntSetting::default(),
+            setting_send_cookies: InheritedBoolSetting::default(),
+            setting_store_cookies: InheritedBoolSetting::default(),
+            setting_http_version: InheritedHttpVersionSetting::default(),
+            default_environment_id: None,
+            description: String::new(),
+        }
+    }
+}
+
+impl UpsertModelInfo for UrlSetting {
+    fn table_name() -> impl IntoTableRef + IntoIden {
+        UrlSettingIden::Table
+    }
+
+    fn id_column() -> impl IntoIden + Eq + Clone {
+        UrlSettingIden::Id
+    }
+
+    fn generate_id() -> String {
+        generate_prefixed_id("us")
+    }
+
+    fn order_by() -> (impl IntoColumnRef, Order) {
+        (UrlSettingIden::CreatedAt, Desc)
+    }
+
+    fn get_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn insert_values(
+        self,
+        source: &UpdateSource,
+    ) -> DbResult<Vec<(impl IntoIden + Eq, impl Into<SimpleExpr>)>> {
+        use UrlSettingIden::*;
+        Ok(vec![
+            (CreatedAt, upsert_date(source, self.created_at)),
+            (UpdatedAt, upsert_date(source, self.updated_at)),
+            (WorkspaceId, self.workspace_id.into()),
+            (UrlPattern, self.url_pattern.trim().to_string().into()),
+            (Enabled, self.enabled.into()),
+            (Authentication, serde_json::to_string(&self.authentication)?.into()),
+            (AuthenticationType, self.authentication_type.into()),
+            (Headers, serde_json::to_string(&self.headers)?.into()),
+            (
+                SettingValidateCertificates,
+                serde_json::to_string(&self.setting_validate_certificates)?.into(),
+            ),
+            (SettingFollowRedirects, serde_json::to_string(&self.setting_follow_redirects)?.into()),
+            (SettingRequestTimeout, serde_json::to_string(&self.setting_request_timeout)?.into()),
+            (SettingSendCookies, serde_json::to_string(&self.setting_send_cookies)?.into()),
+            (SettingStoreCookies, serde_json::to_string(&self.setting_store_cookies)?.into()),
+            (SettingHttpVersion, serde_json::to_string(&self.setting_http_version)?.into()),
+            (DefaultEnvironmentId, self.default_environment_id.into()),
+            (Description, self.description.into()),
+        ])
+    }
+
+    fn update_columns() -> Vec<impl IntoIden> {
+        vec![
+            UrlSettingIden::UpdatedAt,
+            UrlSettingIden::WorkspaceId,
+            UrlSettingIden::UrlPattern,
+            UrlSettingIden::Enabled,
+            UrlSettingIden::Authentication,
+            UrlSettingIden::AuthenticationType,
+            UrlSettingIden::Headers,
+            UrlSettingIden::SettingValidateCertificates,
+            UrlSettingIden::SettingFollowRedirects,
+            UrlSettingIden::SettingRequestTimeout,
+            UrlSettingIden::SettingSendCookies,
+            UrlSettingIden::SettingStoreCookies,
+            UrlSettingIden::SettingHttpVersion,
+            UrlSettingIden::DefaultEnvironmentId,
+            UrlSettingIden::Description,
+        ]
+    }
+
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
+    where
+        Self: Sized,
+    {
+        let authentication: String = row.get("authentication")?;
+        let headers: String = row.get("headers")?;
+        let setting_validate_certificates: String = row.get("setting_validate_certificates")?;
+        let setting_follow_redirects: String = row.get("setting_follow_redirects")?;
+        let setting_request_timeout: String = row.get("setting_request_timeout")?;
+        let setting_send_cookies: String = row.get("setting_send_cookies")?;
+        let setting_store_cookies: String = row.get("setting_store_cookies")?;
+        let setting_http_version: String = row.get("setting_http_version")?;
+        Ok(Self {
+            id: row.get("id")?,
+            model: row.get("model")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+            workspace_id: row.get("workspace_id")?,
+            url_pattern: row.get("url_pattern")?,
+            enabled: row.get("enabled")?,
+            authentication: serde_json::from_str(&authentication).unwrap_or_default(),
+            authentication_type: row.get("authentication_type")?,
+            headers: serde_json::from_str(&headers).unwrap_or_default(),
+            setting_validate_certificates: serde_json::from_str(&setting_validate_certificates)
+                .unwrap_or_default(),
+            setting_follow_redirects: serde_json::from_str(&setting_follow_redirects)
+                .unwrap_or_default(),
+            setting_request_timeout: serde_json::from_str(&setting_request_timeout)
+                .unwrap_or_default(),
+            setting_send_cookies: serde_json::from_str(&setting_send_cookies).unwrap_or_default(),
+            setting_store_cookies: serde_json::from_str(&setting_store_cookies).unwrap_or_default(),
+            setting_http_version: serde_json::from_str(&setting_http_version).unwrap_or_default(),
+            default_environment_id: row.get("default_environment_id")?,
+            description: row.get("description")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export, export_to = "gen_models.ts")]
+#[enum_def(table_name = "request_formats")]
+pub struct RequestFormat {
+    #[ts(type = "\"request_format\"")]
+    pub model: String,
+    pub id: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub workspace_id: String,
+    pub request_id: Option<String>,
+    pub method: String,
+    pub url_template: String,
+    pub summary: String,
+    pub content_type: Option<String>,
+    #[ts(type = "Record<string, any>")]
+    pub path_params_schema: BTreeMap<String, Value>,
+    #[ts(type = "Record<string, any>")]
+    pub query_params_schema: BTreeMap<String, Value>,
+    #[ts(type = "Record<string, any>")]
+    pub headers_schema: BTreeMap<String, Value>,
+    #[ts(type = "Record<string, any>")]
+    pub body_schema: BTreeMap<String, Value>,
+    pub example_body: Option<String>,
+    #[ts(type = "Record<string, any>")]
+    pub response_schema: BTreeMap<String, Value>,
+    pub notes: String,
+}
+
+impl Default for RequestFormat {
+    fn default() -> Self {
+        Self {
+            model: "request_format".to_string(),
+            id: String::new(),
+            created_at: NaiveDateTime::default(),
+            updated_at: NaiveDateTime::default(),
+            workspace_id: String::new(),
+            request_id: None,
+            method: "GET".to_string(),
+            url_template: String::new(),
+            summary: String::new(),
+            content_type: None,
+            path_params_schema: BTreeMap::new(),
+            query_params_schema: BTreeMap::new(),
+            headers_schema: BTreeMap::new(),
+            body_schema: BTreeMap::new(),
+            example_body: None,
+            response_schema: BTreeMap::new(),
+            notes: String::new(),
+        }
+    }
+}
+
+impl UpsertModelInfo for RequestFormat {
+    fn table_name() -> impl IntoTableRef + IntoIden {
+        RequestFormatIden::Table
+    }
+
+    fn id_column() -> impl IntoIden + Eq + Clone {
+        RequestFormatIden::Id
+    }
+
+    fn generate_id() -> String {
+        generate_prefixed_id("rf")
+    }
+
+    fn order_by() -> (impl IntoColumnRef, Order) {
+        (RequestFormatIden::CreatedAt, Desc)
+    }
+
+    fn get_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn insert_values(
+        self,
+        source: &UpdateSource,
+    ) -> DbResult<Vec<(impl IntoIden + Eq, impl Into<SimpleExpr>)>> {
+        use RequestFormatIden::*;
+        Ok(vec![
+            (CreatedAt, upsert_date(source, self.created_at)),
+            (UpdatedAt, upsert_date(source, self.updated_at)),
+            (WorkspaceId, self.workspace_id.into()),
+            (RequestId, self.request_id.into()),
+            (Method, self.method.trim().to_uppercase().into()),
+            (UrlTemplate, self.url_template.trim().to_string().into()),
+            (Summary, self.summary.into()),
+            (ContentType, self.content_type.into()),
+            (PathParamsSchema, serde_json::to_string(&self.path_params_schema)?.into()),
+            (QueryParamsSchema, serde_json::to_string(&self.query_params_schema)?.into()),
+            (HeadersSchema, serde_json::to_string(&self.headers_schema)?.into()),
+            (BodySchema, serde_json::to_string(&self.body_schema)?.into()),
+            (ExampleBody, self.example_body.into()),
+            (ResponseSchema, serde_json::to_string(&self.response_schema)?.into()),
+            (Notes, self.notes.into()),
+        ])
+    }
+
+    fn update_columns() -> Vec<impl IntoIden> {
+        vec![
+            RequestFormatIden::UpdatedAt,
+            RequestFormatIden::WorkspaceId,
+            RequestFormatIden::RequestId,
+            RequestFormatIden::Method,
+            RequestFormatIden::UrlTemplate,
+            RequestFormatIden::Summary,
+            RequestFormatIden::ContentType,
+            RequestFormatIden::PathParamsSchema,
+            RequestFormatIden::QueryParamsSchema,
+            RequestFormatIden::HeadersSchema,
+            RequestFormatIden::BodySchema,
+            RequestFormatIden::ExampleBody,
+            RequestFormatIden::ResponseSchema,
+            RequestFormatIden::Notes,
+        ]
+    }
+
+    fn from_row(row: &DbRow<'_>) -> DbResult<Self>
+    where
+        Self: Sized,
+    {
+        let path_params_schema: String = row.get("path_params_schema")?;
+        let query_params_schema: String = row.get("query_params_schema")?;
+        let headers_schema: String = row.get("headers_schema")?;
+        let body_schema: String = row.get("body_schema")?;
+        let response_schema: String = row.get("response_schema")?;
+        Ok(Self {
+            id: row.get("id")?,
+            model: row.get("model")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+            workspace_id: row.get("workspace_id")?,
+            request_id: row.get("request_id")?,
+            method: row.get("method")?,
+            url_template: row.get("url_template")?,
+            summary: row.get("summary")?,
+            content_type: row.get("content_type")?,
+            path_params_schema: serde_json::from_str(&path_params_schema).unwrap_or_default(),
+            query_params_schema: serde_json::from_str(&query_params_schema).unwrap_or_default(),
+            headers_schema: serde_json::from_str(&headers_schema).unwrap_or_default(),
+            body_schema: serde_json::from_str(&body_schema).unwrap_or_default(),
+            example_body: row.get("example_body")?,
+            response_schema: serde_json::from_str(&response_schema).unwrap_or_default(),
+            notes: row.get("notes")?,
         })
     }
 }
@@ -3221,8 +3629,11 @@ define_any_model! {
     ImportSource,
     KeyValue,
     Plugin,
+    RequestFormat,
     Settings,
     SyncState,
+    UrlSetting,
+    WebsiteCollection,
     WebsocketConnection,
     WebsocketEvent,
     WebsocketRequest,
@@ -3254,8 +3665,11 @@ impl<'de> Deserialize<'de> for AnyModel {
             Some(m) if m == "import_source" => ImportSource(fv(value).unwrap()),
             Some(m) if m == "key_value" => KeyValue(fv(value).unwrap()),
             Some(m) if m == "plugin" => Plugin(fv(value).unwrap()),
+            Some(m) if m == "request_format" => RequestFormat(fv(value).unwrap()),
             Some(m) if m == "settings" => Settings(fv(value).unwrap()),
             Some(m) if m == "sync_state" => SyncState(fv(value).unwrap()),
+            Some(m) if m == "url_setting" => UrlSetting(fv(value).unwrap()),
+            Some(m) if m == "website_collection" => WebsiteCollection(fv(value).unwrap()),
             Some(m) if m == "websocket_connection" => WebsocketConnection(fv(value).unwrap()),
             Some(m) if m == "websocket_event" => WebsocketEvent(fv(value).unwrap()),
             Some(m) if m == "websocket_request" => WebsocketRequest(fv(value).unwrap()),
@@ -3292,6 +3706,15 @@ impl AnyModel {
             AnyModel::Folder(v) => v.name,
             AnyModel::GrpcRequest(v) => compute_name(&v.name, &v.url, "gRPC Request"),
             AnyModel::HttpRequest(v) => compute_name(&v.name, &v.url, "HTTP Request"),
+            AnyModel::RequestFormat(v) => format!("{} {}", v.method, v.url_template),
+            AnyModel::UrlSetting(v) => v.url_pattern,
+            AnyModel::WebsiteCollection(v) => {
+                if !v.site_name.is_empty() {
+                    v.site_name
+                } else {
+                    v.domain_pattern
+                }
+            }
             AnyModel::WebsocketRequest(v) => compute_name(&v.name, &v.url, "WebSocket Request"),
             AnyModel::Workspace(v) => v.name,
             _ => "No Name".to_string(),

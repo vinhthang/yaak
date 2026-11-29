@@ -1,10 +1,14 @@
 use reqwest::StatusCode;
 use std::sync::Arc;
 use yaak_mcp::{
-    EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WebsocketSendParams,
+    CollectionResolutionResult, DatabaseStatusInfo, DatabaseTableCounts, EnvironmentSummary,
+    HostResult, McpHost, SentHttpResponse, UrlResolutionResult, WebsocketSendParams,
     WebsocketSession, WorkspaceInfo,
 };
-use yaak_models::models::{Environment, Folder, HttpRequest, WebsocketRequest};
+use yaak_models::models::{
+    Environment, Folder, HttpRequest, RequestFormat, UrlSetting, WebsiteCollection,
+    WebsocketRequest,
+};
 use yaak_plugins::events::ShowToastRequest;
 
 struct EmptyHost;
@@ -82,6 +86,65 @@ impl McpHost for EmptyHost {
         Err("missing".into())
     }
     fn get_websocket_connection(&self, _: &str, _: &str) -> HostResult<WebsocketSession> {
+        Err("missing".into())
+    }
+    fn get_database_status(&self) -> HostResult<DatabaseStatusInfo> {
+        Ok(DatabaseStatusInfo {
+            backend: "sqlite".into(),
+            config_source: "test".into(),
+            target: "memory".into(),
+            counts: DatabaseTableCounts::default(),
+        })
+    }
+    fn list_website_collections(&self, _: Option<&str>) -> HostResult<Vec<WebsiteCollection>> {
+        Ok(Vec::new())
+    }
+    fn upsert_website_collection(&self, c: &WebsiteCollection) -> HostResult<WebsiteCollection> {
+        Ok(c.clone())
+    }
+    fn delete_website_collection(&self, _: &str) -> HostResult<WebsiteCollection> {
+        Err("missing".into())
+    }
+    fn resolve_collection_for_url(
+        &self,
+        url: &str,
+        _: Option<&str>,
+    ) -> HostResult<CollectionResolutionResult> {
+        Ok(CollectionResolutionResult { url: url.to_string(), collections: Vec::new() })
+    }
+    fn list_url_settings(&self, _: &str) -> HostResult<Vec<UrlSetting>> {
+        Ok(Vec::new())
+    }
+    fn upsert_url_setting(&self, r: &UrlSetting) -> HostResult<UrlSetting> {
+        Ok(r.clone())
+    }
+    fn delete_url_setting(&self, _: &str) -> HostResult<UrlSetting> {
+        Err("missing".into())
+    }
+    fn resolve_url_settings(&self, _: &str, _: &str) -> HostResult<UrlResolutionResult> {
+        Err("missing".into())
+    }
+    fn list_request_formats(
+        &self,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> HostResult<Vec<RequestFormat>> {
+        Ok(Vec::new())
+    }
+    fn get_request_format(
+        &self,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> HostResult<Vec<RequestFormat>> {
+        Ok(Vec::new())
+    }
+    fn upsert_request_format(&self, f: &RequestFormat) -> HostResult<RequestFormat> {
+        Ok(f.clone())
+    }
+    fn delete_request_format(&self, _: &str) -> HostResult<RequestFormat> {
         Err("missing".into())
     }
     fn show_toast(&self, _: ShowToastRequest) -> HostResult<()> {

@@ -54,7 +54,7 @@ async fn mcp_serves_tools_over_stdio() {
         serde_json::from_str::<Value>(&text).unwrap()
     };
 
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 26);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 39);
     assert_eq!(
         call("list_workspaces", json!({})).await,
         json!([{ "id": "wk_test", "name": "Seed Workspace" }])
@@ -374,7 +374,7 @@ async fn mcp_http_requires_the_token() {
     let (status, _, body) = post(&client, &url, auth, Some(&session), list).await;
     assert_eq!(status, reqwest::StatusCode::OK);
     let tools = body.unwrap()["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 26);
+    assert_eq!(tools, 39);
 
     child.kill().await.unwrap();
 }

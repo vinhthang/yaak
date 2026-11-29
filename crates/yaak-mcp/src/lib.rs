@@ -7,10 +7,12 @@ mod params;
 mod server;
 
 use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::future::Future;
 use yaak_models::models::{
-    Environment, Folder, HttpRequest, HttpResponse, WebsocketConnection, WebsocketEvent,
-    WebsocketRequest,
+    Environment, Folder, HttpRequest, HttpRequestHeader, HttpResponse, HttpVersion, RequestFormat,
+    UrlSetting, WebsiteCollection, WebsocketConnection, WebsocketEvent, WebsocketRequest,
 };
 use yaak_plugins::events::ShowToastRequest;
 
@@ -55,6 +57,62 @@ pub struct EnvironmentSummary {
     pub is_base: bool,
     pub color: Option<String>,
     pub variable_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseTableCounts {
+    pub workspaces: usize,
+    pub environments: usize,
+    pub folders: usize,
+    pub http_requests: usize,
+    pub websocket_requests: usize,
+    pub website_collections: usize,
+    pub url_settings: usize,
+    pub request_formats: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseStatusInfo {
+    pub backend: String,
+    pub config_source: String,
+    pub target: String,
+    pub counts: DatabaseTableCounts,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlResolutionResult {
+    pub workspace_id: String,
+    pub url: String,
+    pub matched_rules: Vec<UrlSetting>,
+    pub effective_authentication_type: Option<String>,
+    pub effective_authentication: BTreeMap<String, Value>,
+    pub effective_headers: Vec<HttpRequestHeader>,
+    pub effective_default_environment_id: Option<String>,
+    pub effective_validate_certificates: bool,
+    pub effective_follow_redirects: bool,
+    pub effective_request_timeout: i32,
+    pub effective_send_cookies: bool,
+    pub effective_store_cookies: bool,
+    pub effective_http_version: HttpVersion,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebsiteCollectionMatchInfo {
+    pub collection: WebsiteCollection,
+    pub workspace: WorkspaceInfo,
+    pub url_resolution: UrlResolutionResult,
+    pub matching_formats: Vec<RequestFormat>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionResolutionResult {
+    pub url: String,
+    pub collections: Vec<WebsiteCollectionMatchInfo>,
 }
 
 /// What the tools need from whichever process hosts them. Errors are shown to
@@ -114,6 +172,48 @@ pub trait McpHost: Send + Sync + 'static {
         workspace_id: &str,
         id: &str,
     ) -> HostResult<WebsocketSession>;
+
+    fn get_database_status(&self) -> HostResult<DatabaseStatusInfo>;
+
+    fn list_website_collections(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> HostResult<Vec<WebsiteCollection>>;
+    fn upsert_website_collection(
+        &self,
+        collection: &WebsiteCollection,
+    ) -> HostResult<WebsiteCollection>;
+    fn delete_website_collection(&self, id: &str) -> HostResult<WebsiteCollection>;
+    fn resolve_collection_for_url(
+        &self,
+        url: &str,
+        method: Option<&str>,
+    ) -> HostResult<CollectionResolutionResult>;
+
+    fn list_url_settings(&self, workspace_id: &str) -> HostResult<Vec<UrlSetting>>;
+    fn upsert_url_setting(&self, rule: &UrlSetting) -> HostResult<UrlSetting>;
+    fn delete_url_setting(&self, id: &str) -> HostResult<UrlSetting>;
+    fn resolve_url_settings(
+        &self,
+        workspace_id: &str,
+        url: &str,
+    ) -> HostResult<UrlResolutionResult>;
+
+    fn list_request_formats(
+        &self,
+        workspace_id: Option<&str>,
+        method: Option<&str>,
+        url_substring: Option<&str>,
+    ) -> HostResult<Vec<RequestFormat>>;
+    fn get_request_format(
+        &self,
+        id: Option<&str>,
+        workspace_id: Option<&str>,
+        method: Option<&str>,
+        url: Option<&str>,
+    ) -> HostResult<Vec<RequestFormat>>;
+    fn upsert_request_format(&self, format: &RequestFormat) -> HostResult<RequestFormat>;
+    fn delete_request_format(&self, id: &str) -> HostResult<RequestFormat>;
 
     fn show_toast(&self, toast: ShowToastRequest) -> HostResult<()>;
 }

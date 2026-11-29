@@ -28,14 +28,14 @@ use yaak_models::models::{
     ProxySettingAuth, ResolvedHttpRequestSettings,
 };
 use yaak_models::query_manager::QueryManager;
-use yaak_models::render::render_http_request;
+use yaak_models::render::{make_vars_hashmap, render_http_request};
 use yaak_models::util::{UpdateSource, generate_prefixed_id};
 use yaak_plugins::events::{
     CallHttpAuthenticationRequest, HttpHeader, PluginContext, RenderPurpose,
 };
 use yaak_plugins::manager::PluginManager;
 use yaak_plugins::template_callback::PluginTemplateCallback;
-use yaak_templates::{RenderOptions, TemplateCallback};
+use yaak_templates::{RenderOptions, TemplateCallback, parse_and_render};
 use yaak_tls::find_client_certificate;
 
 const HTTP_EVENT_CHANNEL_CAPACITY: usize = 100;
@@ -408,19 +408,29 @@ pub fn resolve_send_inputs(
     environment_id: Option<&str>,
     cookies: Option<Vec<Cookie>>,
 ) -> Result<HttpSendInputs> {
+    resolve_send_inputs_with_extra_urls(query_manager, request, environment_id, cookies, &[])
+}
+
+pub fn resolve_send_inputs_with_extra_urls(
+    query_manager: &QueryManager,
+    request: &HttpRequest,
+    environment_id: Option<&str>,
+    cookies: Option<Vec<Cookie>>,
+    extra_urls: &[&str],
+) -> Result<HttpSendInputs> {
     let db = query_manager.connect();
 
     let environment_chain = db
         .resolve_environments(&request.workspace_id, request.folder_id.as_deref(), environment_id)
         .map_err(SendHttpRequestError::ResolveEnvironments)?;
 
-    let resolved_request = resolve_inherited_request(query_manager, request)?;
+    let resolved_request = resolve_inherited_request_with_urls(query_manager, request, extra_urls)?;
 
     let workspace =
         db.get_workspace(&request.workspace_id).map_err(SendHttpRequestError::LoadWorkspace)?;
     let settings = db.get_settings();
     let resolved_settings = db
-        .resolve_settings_for_http_request(request)
+        .resolve_settings_for_http_request_with_urls(request, extra_urls)
         .map_err(SendHttpRequestError::ResolveRequestInheritance)?;
 
     Ok(HttpSendInputs {
@@ -436,17 +446,57 @@ pub fn resolve_send_inputs(
     })
 }
 
+async fn resolve_send_inputs_rendered<T: TemplateCallback>(
+    query_manager: &QueryManager,
+    request: &HttpRequest,
+    environment_id: Option<&str>,
+    cookies: Option<Vec<Cookie>>,
+    template_callback: &T,
+) -> Result<HttpSendInputs> {
+    let environment_chain = {
+        let db = query_manager.connect();
+        db.resolve_environments(&request.workspace_id, request.folder_id.as_deref(), environment_id)
+            .map_err(SendHttpRequestError::ResolveEnvironments)?
+    };
+    let rendered_url = if request.url.contains("${[") {
+        let vars = make_vars_hashmap(environment_chain);
+        Some(
+            parse_and_render(&request.url, &vars, template_callback, &RenderOptions::throw())
+                .await
+                .map_err(SendHttpRequestError::RenderRequest)?,
+        )
+    } else {
+        None
+    };
+    let extra_urls: Vec<&str> = rendered_url.as_deref().into_iter().collect();
+    resolve_send_inputs_with_extra_urls(
+        query_manager,
+        request,
+        environment_id,
+        cookies,
+        &extra_urls,
+    )
+}
+
 /// Apply the authentication and headers a request inherits from its folder or workspace.
 pub fn resolve_inherited_request(
     query_manager: &QueryManager,
     request: &HttpRequest,
 ) -> Result<ResolvedHttpRequest> {
+    resolve_inherited_request_with_urls(query_manager, request, &[])
+}
+
+pub fn resolve_inherited_request_with_urls(
+    query_manager: &QueryManager,
+    request: &HttpRequest,
+    extra_urls: &[&str],
+) -> Result<ResolvedHttpRequest> {
     let db = query_manager.connect();
     let (authentication_type, authentication, auth_context_id) = db
-        .resolve_auth_for_http_request(request)
+        .resolve_auth_for_http_request_with_urls(request, extra_urls)
         .map_err(SendHttpRequestError::ResolveRequestInheritance)?;
     let headers = db
-        .resolve_headers_for_http_request(request)
+        .resolve_headers_for_http_request_with_urls(request, extra_urls)
         .map_err(SendHttpRequestError::ResolveRequestInheritance)?;
 
     Ok(ResolvedHttpRequest {
@@ -488,19 +538,20 @@ pub async fn send_http_request_with_plugins(
     params: SendHttpRequestWithPluginsParams<'_>,
 ) -> Result<SendHttpRequestResult> {
     let mut cookie_jar = load_cookie_jar(params.query_manager, params.cookie_jar_id.as_deref())?;
-    let inputs = resolve_send_inputs(
-        params.query_manager,
-        &params.request,
-        params.environment_id,
-        cookie_jar.as_ref().map(|jar| jar.cookies.clone()),
-    )?;
-
     let template_callback = PluginTemplateCallback::new(
         params.plugin_manager.clone(),
         params.encryption_manager.clone(),
         params.plugin_context,
         RenderPurpose::Send,
     );
+    let inputs = resolve_send_inputs_rendered(
+        params.query_manager,
+        &params.request,
+        params.environment_id,
+        cookie_jar.as_ref().map(|jar| jar.cookies.clone()),
+        &template_callback,
+    )
+    .await?;
     let auth_hook = PluginPrepareSendableRequest {
         plugin_manager: params.plugin_manager,
         plugin_context: params.plugin_context.clone(),
@@ -546,12 +597,14 @@ pub async fn send_http_request_by_id<T: TemplateCallback>(
         .get_http_request(params.request_id)
         .map_err(SendHttpRequestError::LoadRequest)?;
     let mut cookie_jar = load_cookie_jar(params.query_manager, params.cookie_jar_id.as_deref())?;
-    let inputs = resolve_send_inputs(
+    let inputs = resolve_send_inputs_rendered(
         params.query_manager,
         &request,
         params.environment_id,
         cookie_jar.as_ref().map(|jar| jar.cookies.clone()),
-    )?;
+        params.template_callback,
+    )
+    .await?;
     let cookie_store = inputs.cookie_store.clone();
 
     let result = send_http_request(SendHttpRequestParams {
@@ -760,7 +813,9 @@ pub async fn send_http_request<T: TemplateCallback>(
         };
 
     let headers_elapsed = duration_to_i32(started_at.elapsed());
-    let body_path = match storage.as_ref() {
+    let use_blob_response = store.is_some_and(|s| s.blob_manager.is_postgres());
+    let body_path = match store {
+        Some(_) if use_blob_response => None,
         Some(storage) => {
             std::fs::create_dir_all(storage.response_dir).map_err(|source| {
                 SendHttpRequestError::CreateResponseDirectory {
@@ -772,7 +827,11 @@ pub async fn send_http_request<T: TemplateCallback>(
         }
         None => None,
     };
-    let response_body_path = body_path.as_ref().map(|p| p.to_string_lossy().to_string());
+    let response_body_path = if use_blob_response {
+        Some(format!("blob://{}", response.id))
+    } else {
+        body_path.as_ref().map(|p| p.to_string_lossy().to_string())
+    };
     let connected_response = HttpResponse {
         state: HttpResponseState::Connected,
         elapsed_headers: headers_elapsed,
@@ -820,6 +879,11 @@ pub async fn send_http_request<T: TemplateCallback>(
             Some((file, path))
         }
         None => None,
+    };
+    let mut body_chunk_writer = if use_blob_response {
+        store.map(|s| BodyChunkWriter::new(s.blob_manager.clone(), response.id.clone()))
+    } else {
+        None
     };
     let mut body_stream =
         http_response.into_body_stream().map_err(SendHttpRequestError::ReadResponseBody)?;
@@ -871,6 +935,9 @@ pub async fn send_http_request<T: TemplateCallback>(
                         SendHttpRequestError::WriteResponseBody { path: path.clone(), source }
                     })?;
                 }
+                if let Some(writer) = body_chunk_writer.as_mut() {
+                    writer.write(chunk).map_err(SendHttpRequestError::PersistResponse)?;
+                }
                 if let Some(tx) = params.emit_response_body_chunks_to.as_ref() {
                     let _ = tx.send(chunk.to_vec());
                 } else if let ResponseBody::Returned(body) = &mut response_body {
@@ -919,6 +986,9 @@ pub async fn send_http_request<T: TemplateCallback>(
             path: path.clone(),
             source,
         })?;
+    }
+    if let Some(writer) = body_chunk_writer.take() {
+        writer.finish().map_err(SendHttpRequestError::PersistResponse)?;
     }
     drop(body_stream);
 
@@ -1516,5 +1586,82 @@ mod tests {
         let stored =
             query_manager.connect().get_cookie_jar("cj_test").expect("Failed to load cookie jar");
         assert_eq!(stored.cookies, vec![cookie("newer")]);
+    }
+
+    #[tokio::test]
+    async fn resolve_send_inputs_rendered_applies_url_settings_for_templated_urls() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let (query_manager, _blob_manager, _rx) = yaak_models::init_standalone(
+            &temp_dir.path().join("db.sqlite"),
+            &temp_dir.path().join("blobs.sqlite"),
+        )
+        .expect("Failed to initialize DB");
+        let source = UpdateSource::Sync;
+
+        let request = query_manager
+            .with_tx(|tx| {
+                let wk = tx.upsert_workspace(&Workspace::default(), &source)?;
+                tx.upsert_environment(
+                    &yaak_models::models::Environment {
+                        workspace_id: wk.id.clone(),
+                        name: "Global".to_string(),
+                        parent_model: "workspace".to_string(),
+                        variables: vec![yaak_models::models::EnvironmentVariable {
+                            enabled: true,
+                            name: "host".to_string(),
+                            value: "api.example.com".to_string(),
+                            id: None,
+                        }],
+                        ..Default::default()
+                    },
+                    &source,
+                )?;
+                let mut auth = std::collections::BTreeMap::new();
+                auth.insert("token".to_string(), serde_json::json!("rendered-tok"));
+                tx.upsert_url_setting(
+                    &yaak_models::models::UrlSetting {
+                        workspace_id: wk.id.clone(),
+                        url_pattern: "https://api.example.com/v1/*".to_string(),
+                        authentication_type: Some("bearer".to_string()),
+                        authentication: auth,
+                        headers: vec![yaak_models::models::HttpRequestHeader {
+                            enabled: true,
+                            name: "X-From-Url".to_string(),
+                            value: "rendered-match".to_string(),
+                            id: None,
+                        }],
+                        setting_validate_certificates: yaak_models::models::InheritedBoolSetting {
+                            enabled: true,
+                            value: false,
+                        },
+                        ..Default::default()
+                    },
+                    &source,
+                )?;
+                tx.upsert_http_request(
+                    &HttpRequest {
+                        workspace_id: wk.id,
+                        method: "GET".to_string(),
+                        url: "https://${[ host ]}/v1/items".to_string(),
+                        ..Default::default()
+                    },
+                    &source,
+                )
+            })
+            .expect("seed");
+
+        let inputs = resolve_send_inputs_rendered(
+            &query_manager,
+            &request,
+            None,
+            None,
+            &NoopTemplateCallback,
+        )
+        .await
+        .expect("resolve_send_inputs_rendered");
+
+        assert_eq!(inputs.request.request().authentication_type.as_deref(), Some("bearer"));
+        assert!(inputs.request.request().headers.iter().any(|h| h.name == "X-From-Url"));
+        assert!(!inputs.runtime_config.settings.validate_certificates.value);
     }
 }

@@ -6,8 +6,7 @@ use crate::queries::MAX_HISTORY_ITEMS;
 use crate::util::UpdateSource;
 use log::{debug, error};
 use sea_query::ExprTrait;
-use sea_query::{Expr, Query, SqliteQueryBuilder};
-use sea_query_rusqlite::RusqliteBinder;
+use sea_query::{Expr, Query};
 use std::fs;
 
 impl<'a> ClientDb<'a> {
@@ -136,17 +135,22 @@ impl<'a> WriteDb<'a> {
         source: &UpdateSource,
         blob_manager: &BlobManager,
     ) -> Result<HttpResponse> {
-        // Delete the body file if it exists
-        if let Some(p) = http_response.body_path.clone() {
+        // Delete the body file if stored on disk (blob:// bodies live in BlobManager)
+        if let Some(p) = http_response.body_path.as_deref()
+            && !p.starts_with("blob://")
+        {
             if let Err(e) = fs::remove_file(p) {
                 error!("Failed to delete body file: {}", e);
-            };
+            }
         }
 
-        // Delete request body blobs (pattern: {response_id}.request)
-        let body_id = format!("{}.request", http_response.id);
-        if let Err(e) = blob_manager.with_tx(|b| b.delete_chunks(&body_id)) {
-            error!("Failed to delete request body blobs: {}", e);
+        // Delete response body blobs (pattern: {response_id}) and request body blobs ({response_id}.request)
+        let req_body_id = format!("{}.request", http_response.id);
+        if let Err(e) = blob_manager.with_tx(|b| {
+            b.delete_chunks(&http_response.id)?;
+            b.delete_chunks(&req_body_id)
+        }) {
+            error!("Failed to delete response/request body blobs: {}", e);
         }
 
         Ok(self.delete(http_response, source)?)
@@ -170,13 +174,12 @@ impl<'a> WriteDb<'a> {
 
     pub fn cancel_pending_http_responses(&self) -> Result<()> {
         let closed = serde_json::to_value(&HttpResponseState::Closed)?;
-        let (sql, params) = Query::update()
+        let stmt = Query::update()
             .table(HttpResponseIden::Table)
             .values([(HttpResponseIden::State, closed.as_str().into())])
             .cond_where(Expr::col(HttpResponseIden::State).ne(closed.as_str()))
-            .build_rusqlite(SqliteQueryBuilder);
-        let mut stmt = self.conn().prepare(sql.as_str())?;
-        stmt.execute(&*params.as_params())?;
+            .to_owned();
+        self.ctx.execute_update(&stmt)?;
         Ok(())
     }
 

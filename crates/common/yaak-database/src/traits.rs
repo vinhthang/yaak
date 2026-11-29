@@ -1,7 +1,7 @@
 use crate::error::Result;
+use crate::row::DbRow;
 use crate::update_source::UpdateSource;
 use chrono::{NaiveDateTime, Utc};
-use rusqlite::Row;
 use sea_query::{IntoColumnRef, IntoIden, IntoTableRef, Order, SimpleExpr};
 
 pub trait UpsertModelInfo {
@@ -15,7 +15,7 @@ pub trait UpsertModelInfo {
         source: &UpdateSource,
     ) -> Result<Vec<(impl IntoIden + Eq, impl Into<SimpleExpr>)>>;
     fn update_columns() -> Vec<impl IntoIden>;
-    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    fn from_row(row: &DbRow<'_>) -> Result<Self>
     where
         Self: Sized;
 }

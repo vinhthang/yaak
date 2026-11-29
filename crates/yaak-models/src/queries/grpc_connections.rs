@@ -5,8 +5,7 @@ use crate::queries::MAX_HISTORY_ITEMS;
 use crate::util::UpdateSource;
 use log::debug;
 use sea_query::ExprTrait;
-use sea_query::{Expr, Query, SqliteQueryBuilder};
-use sea_query_rusqlite::RusqliteBinder;
+use sea_query::{Expr, Query};
 
 impl<'a> ClientDb<'a> {
     pub fn get_grpc_connection(&self, id: &str) -> Result<GrpcConnection> {
@@ -69,13 +68,12 @@ impl<'a> WriteDb<'a> {
 
     pub fn cancel_pending_grpc_connections(&self) -> Result<()> {
         let closed = serde_json::to_value(&GrpcConnectionState::Closed)?;
-        let (sql, params) = Query::update()
+        let stmt = Query::update()
             .table(GrpcConnectionIden::Table)
             .values([(GrpcConnectionIden::State, closed.as_str().into())])
             .cond_where(Expr::col(GrpcConnectionIden::State).ne(closed.as_str()))
-            .build_rusqlite(SqliteQueryBuilder);
-        let mut stmt = self.conn().prepare(sql.as_str())?;
-        stmt.execute(&*params.as_params())?;
+            .to_owned();
+        self.ctx.execute_update(&stmt)?;
         Ok(())
     }
 

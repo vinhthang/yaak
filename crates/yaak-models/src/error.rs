@@ -6,6 +6,10 @@ pub enum Error {
     #[error("SQL error: {0}")]
     SqlError(#[from] rusqlite::Error),
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("Postgres error: {0}")]
+    PostgresError(#[from] postgres::Error),
+
     #[error("SQL Pool error: {0}")]
     SqlPoolError(#[from] yaak_database::PoolError),
 
@@ -47,6 +51,8 @@ impl From<yaak_database::Error> for Error {
     fn from(e: yaak_database::Error) -> Self {
         match e {
             yaak_database::Error::SqlError(e) => Error::SqlError(e),
+            #[cfg(not(target_arch = "wasm32"))]
+            yaak_database::Error::PostgresError(e) => Error::PostgresError(e),
             yaak_database::Error::SqlPoolError(e) => Error::SqlPoolError(e),
             yaak_database::Error::Database(s) => Error::Database(s),
             yaak_database::Error::Io(e) => Error::Io(e),

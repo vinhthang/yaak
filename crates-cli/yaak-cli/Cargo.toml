@@ -40,6 +40,8 @@ tokio = { workspace = true, features = [
   "signal",
   "time",
 ] }
+toml = "0.8"
+url = "2.5"
 walkdir = "2"
 webbrowser = "1"
 zip = "9.0.5"
@@ -62,3 +64,6 @@ rmcp = { version = "3.5.1", default-features = false, features = ["client"] }
 predicates = "3"
 tempfile = "3"
 tokio-tungstenite = { version = "0.30.0", default-features = false }
+
+[features]
+postgres-integration-tests = ["yaak-models/postgres-integration-tests"]

@@ -1,4 +1,6 @@
 use crate::cli::McpArgs;
+use crate::commands::db::collect_database_status;
+use crate::config::ResolvedDatabaseConfig;
 use crate::context::{CliContext, CliExecutionContext};
 use crate::plugin_events::SendContexts;
 use rand::RngExt;
@@ -10,11 +12,16 @@ use yaak::ws::{SendWebsocketRequestWithPluginsParams, send_websocket_request_wit
 use yaak_crypto::manager::EncryptionManager;
 use yaak_http::manager::HttpConnectionManager;
 use yaak_mcp::{
-    EnvironmentSummary, HostResult, McpHost, SentHttpResponse, WebsocketSendParams,
+    CollectionResolutionResult, DatabaseStatusInfo, EnvironmentSummary, HostResult, McpHost,
+    SentHttpResponse, UrlResolutionResult, WebsiteCollectionMatchInfo, WebsocketSendParams,
     WebsocketSession, WorkspaceInfo,
 };
 use yaak_models::blob_manager::BlobManager;
-use yaak_models::models::{Environment, Folder, HttpRequest, WebsocketRequest};
+use yaak_models::client_db::ClientDb;
+use yaak_models::models::{
+    Environment, Folder, HttpRequest, RequestFormat, UrlSetting, WebsiteCollection,
+    WebsocketRequest,
+};
 use yaak_models::query_manager::QueryManager;
 use yaak_models::util::UpdateSource;
 use yaak_plugins::events::{PluginContext, ShowToastRequest};
@@ -48,6 +55,7 @@ pub async fn run(
     let host = CliMcpHost {
         query_manager: ctx.query_manager().clone(),
         blob_manager: ctx.blob_manager().clone(),
+        database_config: ctx.database_config().clone(),
         plugin_manager: ctx.plugin_manager(),
         encryption_manager: ctx.encryption_manager.clone(),
         connection_manager: ctx.connection_manager().clone(),
@@ -118,6 +126,7 @@ fn generate_token() -> String {
 struct CliMcpHost {
     query_manager: QueryManager,
     blob_manager: BlobManager,
+    database_config: ResolvedDatabaseConfig,
     plugin_manager: Arc<PluginManager>,
     encryption_manager: Arc<EncryptionManager>,
     connection_manager: Arc<HttpConnectionManager>,
@@ -152,6 +161,7 @@ impl CliMcpHost {
         workspace_id: &str,
         request_workspace_id: &str,
         environment_id: Option<String>,
+        request_url: Option<&str>,
         kind: &str,
     ) -> HostResult<(Option<String>, Option<String>)> {
         let environment_id = match environment_id {
@@ -166,7 +176,23 @@ impl CliMcpHost {
                     .map_err(|e| e.to_string())?;
                 Some(environment.id)
             }
-            None => self.active_environment_id(request_workspace_id)?,
+            None => match self.active_environment_id(request_workspace_id)? {
+                Some(id) => Some(id),
+                None => {
+                    if let Some(url) = request_url.map(str::trim).filter(|u| !u.is_empty()) {
+                        let db = self.query_manager.connect();
+                        db.resolve_default_environment_for_url(request_workspace_id, &[url])
+                            .map_err(|e| e.to_string())?
+                            .and_then(|env_id| {
+                                db.get_environment_for_workspace(request_workspace_id, &env_id)
+                                    .ok()
+                                    .map(|e| e.id)
+                            })
+                    } else {
+                        None
+                    }
+                }
+            },
         };
         let cookie_jar_id = match &self.cookie_jar_id {
             Some(id) => Some(id.clone()),
@@ -180,6 +206,44 @@ impl CliMcpHost {
                 .map(|jar| jar.id),
         };
         Ok((environment_id, cookie_jar_id))
+    }
+
+    fn build_url_resolution_result(
+        db: &ClientDb<'_>,
+        workspace_id: &str,
+        url: &str,
+    ) -> HostResult<UrlResolutionResult> {
+        let probe = HttpRequest {
+            workspace_id: workspace_id.to_string(),
+            url: url.to_string(),
+            ..Default::default()
+        };
+        let layer =
+            db.resolve_url_settings_layer(workspace_id, &[url]).map_err(|e| e.to_string())?;
+        let (effective_authentication_type, effective_authentication, _) =
+            db.resolve_auth_for_http_request(&probe).map_err(|e| e.to_string())?;
+        let effective_headers =
+            db.resolve_headers_for_http_request(&probe).map_err(|e| e.to_string())?;
+        let settings = db.resolve_settings_for_http_request(&probe).map_err(|e| e.to_string())?;
+        let effective_default_environment_id = db
+            .resolve_default_environment_for_url(workspace_id, &[url])
+            .map_err(|e| e.to_string())?;
+
+        Ok(UrlResolutionResult {
+            workspace_id: workspace_id.to_string(),
+            url: url.to_string(),
+            matched_rules: layer.matched_rules,
+            effective_authentication_type,
+            effective_authentication,
+            effective_headers,
+            effective_default_environment_id,
+            effective_validate_certificates: settings.validate_certificates.value,
+            effective_follow_redirects: settings.follow_redirects.value,
+            effective_request_timeout: settings.request_timeout.value,
+            effective_send_cookies: settings.send_cookies.value,
+            effective_store_cookies: settings.store_cookies.value,
+            effective_http_version: settings.http_version.value,
+        })
     }
 }
 
@@ -309,6 +373,7 @@ impl McpHost for CliMcpHost {
             workspace_id,
             &request.workspace_id,
             environment_id,
+            Some(&request.url),
             "HTTP request",
         )?;
         let plugin_context =
@@ -343,8 +408,11 @@ impl McpHost for CliMcpHost {
         })
         .await
         .map_err(|e| e.to_string())?;
-        let store = yaak::response_body::FileResponseBodyStore::new(&self.query_manager);
-        let body = yaak::response_body::sent_response_bytes(
+        let store = yaak::response_body::StorageResponseBodyStore::new(
+            &self.query_manager,
+            &self.blob_manager,
+        );
+        let body = yaak::response_body::read_sent_response_bytes(
             &store,
             &result.response.id,
             result.response_body,
@@ -384,7 +452,10 @@ impl McpHost for CliMcpHost {
             return Err(format!("No HTTP response or request with ID {id} found"));
         };
 
-        let store = yaak::response_body::FileResponseBodyStore::new(&self.query_manager);
+        let store = yaak::response_body::StorageResponseBodyStore::new(
+            &self.query_manager,
+            &self.blob_manager,
+        );
         let body = if store.has_stored_body(&response.id).map_err(|e| e.to_string())? {
             Some(
                 yaak::response_body::read_all_bytes(&store, &response.id)
@@ -429,6 +500,7 @@ impl McpHost for CliMcpHost {
             workspace_id,
             &request.workspace_id,
             params.environment_id,
+            Some(&request.url),
             "WebSocket request",
         )?;
         let plugin_context =
@@ -499,6 +571,155 @@ impl McpHost for CliMcpHost {
             .map_err(|e| format!("Failed to list WebSocket events: {e}"))?;
         events.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
         Ok(WebsocketSession { connection, events })
+    }
+
+    fn get_database_status(&self) -> HostResult<DatabaseStatusInfo> {
+        collect_database_status(&self.query_manager, &self.database_config)
+    }
+
+    fn list_website_collections(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> HostResult<Vec<WebsiteCollection>> {
+        let db = self.query_manager.connect();
+        match workspace_id {
+            Some(wid) => db.list_website_collections(wid).map_err(|e| e.to_string()),
+            None => db.list_all_website_collections().map_err(|e| e.to_string()),
+        }
+    }
+
+    fn upsert_website_collection(
+        &self,
+        collection: &WebsiteCollection,
+    ) -> HostResult<WebsiteCollection> {
+        self.query_manager
+            .with_tx(|tx| tx.upsert_website_collection(collection, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to upsert website collection: {e}"))
+    }
+
+    fn delete_website_collection(&self, id: &str) -> HostResult<WebsiteCollection> {
+        self.query_manager
+            .with_tx(|tx| tx.delete_website_collection_by_id(id, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to delete website collection: {e}"))
+    }
+
+    fn resolve_collection_for_url(
+        &self,
+        url: &str,
+        method: Option<&str>,
+    ) -> HostResult<CollectionResolutionResult> {
+        let db = self.query_manager.connect();
+        let matched = db.resolve_collections_for_url(url).map_err(|e| e.to_string())?;
+        let mut collections = Vec::with_capacity(matched.len());
+        for entry in matched {
+            let wid = entry.collection.workspace_id.clone();
+            let workspace = db.get_workspace(&wid).map_err(|e| e.to_string())?;
+            let url_resolution = Self::build_url_resolution_result(&db, &wid, url)?;
+            let matching_formats = db
+                .find_request_formats_by_url(Some(&wid), method, url)
+                .map_err(|e| e.to_string())?;
+            collections.push(WebsiteCollectionMatchInfo {
+                collection: entry.collection,
+                workspace: WorkspaceInfo { id: workspace.id, name: workspace.name },
+                url_resolution,
+                matching_formats,
+            });
+        }
+        Ok(CollectionResolutionResult { url: url.to_string(), collections })
+    }
+
+    fn list_url_settings(&self, workspace_id: &str) -> HostResult<Vec<UrlSetting>> {
+        self.query_manager.connect().list_url_settings(workspace_id).map_err(|e| e.to_string())
+    }
+
+    fn upsert_url_setting(&self, rule: &UrlSetting) -> HostResult<UrlSetting> {
+        self.query_manager
+            .with_tx(|tx| tx.upsert_url_setting(rule, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to upsert URL setting: {e}"))
+    }
+
+    fn delete_url_setting(&self, id: &str) -> HostResult<UrlSetting> {
+        self.query_manager
+            .with_tx(|tx| tx.delete_url_setting_by_id(id, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to delete URL setting: {e}"))
+    }
+
+    fn resolve_url_settings(
+        &self,
+        workspace_id: &str,
+        url: &str,
+    ) -> HostResult<UrlResolutionResult> {
+        let db = self.query_manager.connect();
+        Self::build_url_resolution_result(&db, workspace_id, url)
+    }
+
+    fn list_request_formats(
+        &self,
+        workspace_id: Option<&str>,
+        method: Option<&str>,
+        url_substring: Option<&str>,
+    ) -> HostResult<Vec<RequestFormat>> {
+        let db = self.query_manager.connect();
+        let mut formats = match workspace_id {
+            Some(wid) => db.list_request_formats(wid).map_err(|e| e.to_string())?,
+            None => db.list_all_request_formats().map_err(|e| e.to_string())?,
+        };
+        if let Some(m) = method.map(str::trim).filter(|m| !m.is_empty()) {
+            formats.retain(|f| f.method.eq_ignore_ascii_case(m));
+        }
+        if let Some(sub) = url_substring.map(str::trim).filter(|s| !s.is_empty()) {
+            let sub_lower = sub.to_lowercase();
+            formats.retain(|f| f.url_template.to_lowercase().contains(&sub_lower));
+        }
+        Ok(formats)
+    }
+
+    fn get_request_format(
+        &self,
+        id: Option<&str>,
+        workspace_id: Option<&str>,
+        method: Option<&str>,
+        url: Option<&str>,
+    ) -> HostResult<Vec<RequestFormat>> {
+        let db = self.query_manager.connect();
+        if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(fmt) = db.get_request_format(id) {
+                return Ok(vec![fmt]);
+            }
+            if let Some(wid) = workspace_id
+                && let Some(fmt) = db.get_request_format_by_request_id(wid, id)
+            {
+                return Ok(vec![fmt]);
+            }
+            let by_req: Vec<RequestFormat> = db
+                .list_all_request_formats()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|f| f.request_id.as_deref() == Some(id))
+                .collect();
+            if !by_req.is_empty() {
+                return Ok(by_req);
+            }
+            return Err(format!("No request format found with ID or request ID {id}"));
+        }
+        if let Some(url) = url.map(str::trim).filter(|s| !s.is_empty()) {
+            return db
+                .find_request_formats_by_url(workspace_id, method, url)
+                .map_err(|e| e.to_string());
+        }
+        Err("Provide either 'id' or 'url' to get_request_format".to_string())
+    }
+
+    fn upsert_request_format(&self, format: &RequestFormat) -> HostResult<RequestFormat> {
+        self.query_manager
+            .with_tx(|tx| tx.upsert_request_format(format, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to upsert request format: {e}"))
+    }
+
+    fn delete_request_format(&self, id: &str) -> HostResult<RequestFormat> {
+        self.query_manager
+            .with_tx(|tx| tx.delete_request_format_by_id(id, &UpdateSource::Sync))
+            .map_err(|e| format!("Failed to delete request format: {e}"))
     }
 
     fn show_toast(&self, toast: ShowToastRequest) -> HostResult<()> {
@@ -572,6 +793,13 @@ mod tests {
                 )),
                 query_manager: query_manager.clone(),
                 blob_manager,
+                database_config: crate::config::ResolvedDatabaseConfig {
+                    backend: crate::config::ResolvedDatabaseBackend::Sqlite {
+                        db_path: dir.path().join("db.sqlite"),
+                        blob_path: dir.path().join("blobs.sqlite"),
+                    },
+                    source: crate::config::DatabaseConfigSource::DefaultSqlite,
+                },
                 plugin_manager: plugin_manager.clone(),
                 connection_manager: Arc::new(HttpConnectionManager::new()),
                 response_dir: dir.path().join("responses"),
@@ -747,11 +975,16 @@ mod tests {
                 "create_websocket_request",
                 "delete_folder",
                 "delete_http_request",
+                "delete_request_format",
+                "delete_url_settings",
+                "delete_website_collection",
                 "delete_websocket_request",
+                "get_database_status",
                 "get_environment",
                 "get_environment_id",
                 "get_folder",
                 "get_http_request",
+                "get_request_format",
                 "get_response_body",
                 "get_websocket_connection",
                 "get_websocket_request",
@@ -759,8 +992,13 @@ mod tests {
                 "list_environments",
                 "list_folders",
                 "list_http_requests",
+                "list_request_formats",
+                "list_url_settings",
+                "list_website_collections",
                 "list_websocket_requests",
                 "list_workspaces",
+                "resolve_collection_for_url",
+                "resolve_url_settings",
                 "send_http_batch",
                 "send_http_request",
                 "send_websocket_request",
@@ -768,6 +1006,9 @@ mod tests {
                 "update_folder",
                 "update_http_request",
                 "update_websocket_request",
+                "upsert_request_format",
+                "upsert_url_settings",
+                "upsert_website_collection",
             ]
         );
         let send = tools.iter().find(|t| t.name == "send_http_request").unwrap();
@@ -1572,6 +1813,99 @@ mod tests {
         let empty =
             fx.json("list_websocket_requests", json!({ "workspaceId": fx.workspace_id })).await;
         assert_eq!(empty.as_array().unwrap().len(), 0);
+
+        fx.finish().await;
+    }
+
+    #[tokio::test]
+    async fn database_catalog_url_settings_and_formats_end_to_end() {
+        let mut fx = Fixture::new(None).await;
+
+        let tools = fx.client.list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), 39, "expected 39 MCP tools");
+
+        // Database status reflects seeded counts
+        let status = fx.json("get_database_status", json!({})).await;
+        assert_eq!(status["backend"], "sqlite");
+        assert_eq!(status["counts"]["workspaces"], 1);
+        assert_eq!(status["counts"]["httpRequests"], 1);
+
+        // Extract echo URL from seeded request
+        let seeded_req = fx.json("get_http_request", json!({ "id": fx.request_id })).await;
+        let url = seeded_req["url"].as_str().unwrap().to_string();
+        let origin = url.strip_suffix("/echo").unwrap().to_string();
+        let host = origin.strip_prefix("http://").unwrap().to_string();
+
+        // Upsert website collection binding default environment "a" for this host
+        let col = fx
+            .json(
+                "upsert_website_collection",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "domainPattern": host,
+                    "baseUrl": origin,
+                    "siteName": "Echo Local",
+                    "defaultEnvironmentId": fx.environments[1],
+                }),
+            )
+            .await;
+        let ws_col_id = col["id"].as_str().unwrap().to_string();
+        assert!(ws_col_id.starts_with("ws_"), "{col}");
+
+        // Upsert URL setting adding shared header without overriding request auth
+        let rule = fx
+            .json(
+                "upsert_url_settings",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "urlPattern": format!("{origin}/*"),
+                    "headers": [{ "name": "X-Url-Rule", "value": "applied-${[ marker ]}", "enabled": true }],
+                }),
+            )
+            .await;
+        let us_id = rule["id"].as_str().unwrap().to_string();
+        assert!(us_id.starts_with("us_"), "{rule}");
+
+        // Upsert request format for this endpoint
+        let fmt = fx
+            .json(
+                "upsert_request_format",
+                json!({
+                    "workspaceId": fx.workspace_id,
+                    "requestId": fx.request_id,
+                    "method": "GET",
+                    "urlTemplate": url,
+                    "summary": "Echo endpoint",
+                }),
+            )
+            .await;
+        let rf_id = fmt["id"].as_str().unwrap().to_string();
+        assert!(rf_id.starts_with("rf_"), "{fmt}");
+
+        // Resolve collection & URL settings for URL
+        let resolved_col =
+            fx.json("resolve_collection_for_url", json!({ "url": url, "method": "GET" })).await;
+        assert_eq!(resolved_col["collections"].as_array().unwrap().len(), 1);
+        assert_eq!(resolved_col["collections"][0]["collection"]["siteName"], "Echo Local");
+        assert_eq!(resolved_col["collections"][0]["matchingFormats"].as_array().unwrap().len(), 1);
+
+        let got_fmt = fx.json("get_request_format", json!({ "id": fx.request_id })).await;
+        assert_eq!(got_fmt[0]["id"], rf_id);
+
+        // Send HTTP request with NO active/explicit environment: must inherit env "a" from
+        // website_collections + X-Url-Rule header from url_settings!
+        let _sent = fx.json("send_http_request", json!({ "id": fx.request_id })).await;
+        let raw_http = fx.received.recv().await.unwrap().to_lowercase();
+        assert!(raw_http.contains("x-environment: a"), "expected default env 'a': {raw_http}");
+        assert!(
+            raw_http.contains("x-url-rule: applied-a"),
+            "expected inherited X-Url-Rule header: {raw_http}"
+        );
+
+        // Clean up catalog items via delete tools
+        fx.ok("delete_request_format", json!({ "id": rf_id })).await;
+        fx.ok("delete_url_settings", json!({ "id": us_id })).await;
+        fx.ok("delete_website_collection", json!({ "id": ws_col_id })).await;
 
         fx.finish().await;
     }

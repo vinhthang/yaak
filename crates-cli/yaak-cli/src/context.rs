@@ -1,3 +1,7 @@
+use crate::config::{
+    DatabaseResolutionInput, ResolvedDatabaseBackend, ResolvedDatabaseConfig,
+    resolve_database_config,
+};
 use crate::plugin_events::{CliPluginEventBridge, SendContexts};
 use include_dir::{Dir, include_dir};
 use std::fs;
@@ -29,6 +33,7 @@ pub struct CliExecutionContext {
 
 pub struct CliContext {
     data_dir: PathBuf,
+    database_config: ResolvedDatabaseConfig,
     query_manager: QueryManager,
     blob_manager: BlobManager,
     pub encryption_manager: Arc<EncryptionManager>,
@@ -38,17 +43,41 @@ pub struct CliContext {
 }
 
 impl CliContext {
+    #[allow(dead_code)]
     pub fn new(data_dir: PathBuf, app_id: &str) -> Self {
-        let db_path = data_dir.join("db.sqlite");
-        let blob_path = data_dir.join("blobs.sqlite");
-        let (query_manager, blob_manager, _rx) =
-            match yaak_models::init_standalone(&db_path, &blob_path) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("Error: Failed to initialize database: {err}");
-                    std::process::exit(1);
-                }
-            };
+        Self::new_with_options(data_dir, app_id, None, None)
+    }
+
+    pub fn new_with_options(
+        data_dir: PathBuf,
+        app_id: &str,
+        config_path: Option<&Path>,
+        cli_database_url: Option<&str>,
+    ) -> Self {
+        let env_database_url = std::env::var("YAAK_DATABASE_URL").ok();
+        let database_config = match resolve_database_config(&DatabaseResolutionInput {
+            data_dir: &data_dir,
+            cli_database_url,
+            env_database_url: env_database_url.as_deref(),
+            cli_config_path: config_path,
+        }) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("Error: Failed to resolve database config: {err}");
+                std::process::exit(1);
+            }
+        };
+
+        let (query_manager, blob_manager, _rx) = match &database_config.backend {
+            ResolvedDatabaseBackend::Sqlite { db_path, blob_path } => {
+                yaak_models::init_standalone(db_path, blob_path)
+            }
+            ResolvedDatabaseBackend::Postgres(pg_config) => yaak_models::init_postgres(pg_config),
+        }
+        .unwrap_or_else(|err| {
+            eprintln!("Error: Failed to initialize database: {err}");
+            std::process::exit(1);
+        });
 
         // Guest: the desktop may have this DB open, so only what's safe beside a live session
         let _ = query_manager.with_tx(|tx| {
@@ -59,6 +88,7 @@ impl CliContext {
 
         Self {
             data_dir,
+            database_config,
             query_manager,
             blob_manager,
             encryption_manager,
@@ -116,6 +146,10 @@ impl CliContext {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn database_config(&self) -> &ResolvedDatabaseConfig {
+        &self.database_config
     }
 
     pub fn db(&self) -> ClientDb<'_> {

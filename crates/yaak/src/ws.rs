@@ -55,14 +55,7 @@ pub async fn send_websocket_request_with_plugins(
     params: SendWebsocketRequestWithPluginsParams<'_>,
 ) -> std::result::Result<WebsocketSessionResult, String> {
     let started = Instant::now();
-    let (
-        environment_chain,
-        resolved_settings,
-        settings,
-        resolved_request,
-        auth_context_id,
-        mut cookie_jar,
-    ) = {
+    let (environment_chain, settings, mut cookie_jar) = {
         let db = params.query_manager.connect();
         let environment_chain = db
             .resolve_environments(
@@ -71,27 +64,12 @@ pub async fn send_websocket_request_with_plugins(
                 params.environment_id,
             )
             .map_err(|e| format!("Failed to resolve environments: {e}"))?;
-        let resolved_settings = db
+        let settings = db.get_settings();
+        let provisional_settings = db
             .resolve_settings_for_websocket_request(&params.request)
             .map_err(|e| format!("Failed to resolve request settings: {e}"))?;
-        let settings = db.get_settings();
-
-        let (resolved_request, auth_context_id) = {
-            let mut req = params.request.clone();
-            let (auth_type, auth, auth_ctx_id) = db
-                .resolve_auth_for_websocket_request(&params.request)
-                .map_err(|e| format!("Failed to resolve auth: {e}"))?;
-            req.authentication_type = auth_type;
-            req.authentication = auth;
-            req.headers = db
-                .resolve_headers_for_websocket_request(&params.request)
-                .map_err(|e| format!("Failed to resolve headers: {e}"))?;
-            req.message = params.request.message.clone();
-            (req, auth_ctx_id)
-        };
-
         let cookie_jar = match (
-            resolved_settings.send_cookies.value || resolved_settings.store_cookies.value,
+            provisional_settings.send_cookies.value || provisional_settings.store_cookies.value,
             params.cookie_jar_id.as_deref(),
         ) {
             (true, Some(id)) => {
@@ -99,15 +77,7 @@ pub async fn send_websocket_request_with_plugins(
             }
             _ => None,
         };
-
-        (
-            environment_chain,
-            resolved_settings,
-            settings,
-            resolved_request,
-            auth_context_id,
-            cookie_jar,
-        )
+        (environment_chain, settings, cookie_jar)
     };
 
     let cb = PluginTemplateCallback::new(
@@ -117,6 +87,45 @@ pub async fn send_websocket_request_with_plugins(
         RenderPurpose::Send,
     );
     let render_opt = RenderOptions { error_behavior: RenderErrorBehavior::Throw };
+
+    let rendered_url = if params.request.url.contains("${[") {
+        let vars = make_vars_hashmap(environment_chain.clone());
+        Some(
+            parse_and_render(&params.request.url, &vars, &cb, &render_opt)
+                .await
+                .map_err(|e| format!("Failed to render WebSocket URL: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let (resolved_settings, resolved_request, auth_context_id) = {
+        let extra_urls: Vec<&str> = rendered_url.as_deref().into_iter().collect();
+        let db = params.query_manager.connect();
+        let resolved_settings = db
+            .resolve_settings_for_websocket_request_with_urls(&params.request, &extra_urls)
+            .map_err(|e| format!("Failed to resolve request settings: {e}"))?;
+        let (auth_type, auth, auth_ctx_id) = db
+            .resolve_auth_for_websocket_request_with_urls(&params.request, &extra_urls)
+            .map_err(|e| format!("Failed to resolve auth: {e}"))?;
+        let headers = db
+            .resolve_headers_for_websocket_request_with_urls(&params.request, &extra_urls)
+            .map_err(|e| format!("Failed to resolve headers: {e}"))?;
+        let mut req = params.request.clone();
+        req.authentication_type = auth_type;
+        req.authentication = auth;
+        req.headers = headers;
+        req.message = params.request.message.clone();
+        if cookie_jar.is_none()
+            && (resolved_settings.send_cookies.value || resolved_settings.store_cookies.value)
+            && let Some(id) = params.cookie_jar_id.as_deref()
+        {
+            cookie_jar =
+                Some(db.get_cookie_jar(id).map_err(|e| format!("Failed to load cookie jar: {e}"))?);
+        }
+        (resolved_settings, req, auth_ctx_id)
+    };
+
     let request =
         render_websocket_request(&resolved_request, environment_chain.clone(), &cb, &render_opt)
             .await

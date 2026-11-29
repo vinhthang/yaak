@@ -4,9 +4,13 @@ use include_dir::{Dir, DirEntry, include_dir};
 use log::{debug, info};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha384};
+#[cfg(not(target_arch = "wasm32"))]
+use yaak_database::PostgresPool;
 use yaak_database::SqlitePool;
 
 static MIGRATIONS_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/migrations");
+#[cfg(not(target_arch = "wasm32"))]
+static PG_MIGRATIONS_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/pg_migrations");
 
 pub fn migrate_db(pool: &SqlitePool) -> Result<()> {
     info!("Running database migrations");
@@ -72,6 +76,103 @@ pub fn migrate_db(pool: &SqlitePool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn migrate_postgres_db(pool: &PostgresPool) -> Result<()> {
+    info!("Running PostgreSQL database migrations");
+
+    {
+        let mut conn = pool.get()?;
+        conn.batch_execute(
+            "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+                version        BIGINT PRIMARY KEY,
+                description    TEXT NOT NULL,
+                installed_on   TIMESTAMP WITHOUT TIME ZONE DEFAULT (NOW() AT TIME ZONE 'UTC') NOT NULL,
+                success        BOOLEAN NOT NULL,
+                checksum       BYTEA NOT NULL,
+                execution_time BIGINT NOT NULL
+            )",
+        )?;
+    }
+
+    let mut entries = PG_MIGRATIONS_DIR
+        .entries()
+        .iter()
+        .filter(|e| e.path().extension().map(|ext| ext == "sql").unwrap_or(false))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|e| e.path());
+
+    let mut num_migrations = 0;
+    let mut ran_migrations = 0;
+    for entry in entries {
+        num_migrations += 1;
+        let mut conn = pool.get()?;
+        let mut tx = conn.transaction()?;
+        match run_pg_migration(entry, &mut tx) {
+            Ok(ran) => {
+                if ran {
+                    ran_migrations += 1;
+                }
+                tx.commit()?;
+            }
+            Err(e) => {
+                let name = entry.path().file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
+                let _ = tx.rollback();
+                return Err(MigrationError(format!("{name} failed with {e}")));
+            }
+        }
+    }
+
+    if ran_migrations == 0 {
+        info!("No PostgreSQL migrations to run out of {}", num_migrations);
+    } else {
+        info!("Ran {}/{} PostgreSQL migrations", ran_migrations, num_migrations);
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_pg_migration(
+    migration_path: &DirEntry,
+    tx: &mut yaak_database::PostgresTransaction<'_>,
+) -> Result<bool> {
+    let start = elapsed_timer();
+    let filename = migration_path
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("Failed to read migration filename");
+    let (version_str, description) =
+        split_migration_filename(filename).expect("Failed to parse migration filename");
+    let version: i64 = version_str.parse().map_err(|e| {
+        MigrationError(format!("Invalid PostgreSQL migration version '{version_str}': {e}"))
+    })?;
+
+    let existing =
+        tx.query_opt("SELECT 1 FROM _sqlx_migrations WHERE version = $1", &[&version])?;
+    if existing.is_some() {
+        debug!("Skipping already run PostgreSQL migration {description}");
+        return Ok(false);
+    }
+
+    let sql =
+        migration_path.as_file().unwrap().contents_utf8().expect("Failed to read migration file");
+    info!("Applying PostgreSQL migration {description}");
+    tx.batch_execute(sql)?;
+
+    let execution_time = start();
+    let mut hasher = Sha384::new();
+    hasher.update(sql.as_bytes());
+    let checksum = hasher.finalize().to_vec();
+
+    tx.execute(
+        "INSERT INTO _sqlx_migrations (version, description, execution_time, checksum, success) VALUES ($1, $2, $3, $4, $5)",
+        &[&version, &description, &execution_time, &checksum, &true],
+    )?;
+
+    Ok(true)
 }
 
 fn run_migration(migration_path: &DirEntry, tx: &mut rusqlite::Transaction) -> Result<bool> {

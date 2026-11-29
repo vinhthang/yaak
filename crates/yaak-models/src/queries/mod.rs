@@ -17,8 +17,11 @@ mod key_values;
 mod model_changes;
 mod plugin_key_values;
 mod plugins;
+mod request_formats;
 mod settings;
 mod sync_states;
+mod url_settings;
+mod website_collections;
 mod websocket_connections;
 mod websocket_events;
 mod websocket_requests;
@@ -26,6 +29,8 @@ mod workspace_metas;
 pub mod workspaces;
 pub(crate) use duplicate_name::conflict_free_name;
 pub use model_changes::PersistedModelChange;
+pub use url_settings::ResolvedUrlSettingsLayer;
+pub use website_collections::MatchedWebsiteCollection;
 
 const MAX_HISTORY_ITEMS: usize = 20;
 

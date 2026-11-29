@@ -3,12 +3,11 @@ use crate::error::Result;
 use crate::models::{PluginKeyValue, PluginKeyValueIden};
 use sea_query::ExprTrait;
 use sea_query::Keyword::CurrentTimestamp;
-use sea_query::{Asterisk, Cond, Expr, OnConflict, Query, SqliteQueryBuilder};
-use sea_query_rusqlite::RusqliteBinder;
+use sea_query::{Asterisk, Cond, Expr, OnConflict, Query};
 
 impl<'a> ClientDb<'a> {
     pub fn get_plugin_key_value(&self, plugin_name: &str, key: &str) -> Option<PluginKeyValue> {
-        let (sql, params) = Query::select()
+        let stmt = Query::select()
             .from(PluginKeyValueIden::Table)
             .column(Asterisk)
             .cond_where(
@@ -16,11 +15,8 @@ impl<'a> ClientDb<'a> {
                     .add(Expr::col(PluginKeyValueIden::PluginName).eq(plugin_name))
                     .add(Expr::col(PluginKeyValueIden::Key).eq(key)),
             )
-            .build_rusqlite(SqliteQueryBuilder);
-        self.conn()
-            .resolve()
-            .query_row(sql.as_str(), &*params.as_params(), |row| row.try_into())
-            .ok()
+            .to_owned();
+        self.ctx.query_optional_with(&stmt, PluginKeyValue::from_db_row).ok().flatten()
     }
 }
 
@@ -33,7 +29,7 @@ impl<'a> WriteDb<'a> {
     ) -> (PluginKeyValue, bool) {
         let existing = self.get_plugin_key_value(plugin_name, key);
 
-        let (sql, params) = Query::insert()
+        let stmt = Query::insert()
             .into_table(PluginKeyValueIden::Table)
             .columns([
                 PluginKeyValueIden::CreatedAt,
@@ -50,36 +46,35 @@ impl<'a> WriteDb<'a> {
                 value.into(),
             ])
             .on_conflict(
-                OnConflict::new()
+                OnConflict::columns([PluginKeyValueIden::PluginName, PluginKeyValueIden::Key])
                     .update_columns([PluginKeyValueIden::UpdatedAt, PluginKeyValueIden::Value])
                     .to_owned(),
             )
             .returning_all()
-            .build_rusqlite(SqliteQueryBuilder);
+            .to_owned();
 
-        let mut stmt =
-            self.conn().prepare(sql.as_str()).expect("Failed to prepare PluginKeyValue upsert");
-        let m: PluginKeyValue = stmt
-            .query_row(&*params.as_params(), |row| row.try_into())
-            .expect("Failed to upsert KeyValue");
+        let m = self
+            .ctx
+            .insert_returning_one_with(&stmt, PluginKeyValue::from_db_row)
+            .expect("Failed to upsert PluginKeyValue");
 
         (m, existing.is_none())
     }
 
     pub fn delete_plugin_key_value(&self, namespace: &str, key: &str) -> Result<bool> {
-        if let None = self.get_plugin_key_value(namespace, key) {
+        if self.get_plugin_key_value(namespace, key).is_none() {
             return Ok(false);
         };
 
-        let (sql, params) = Query::delete()
+        let stmt = Query::delete()
             .from_table(PluginKeyValueIden::Table)
             .cond_where(
                 Cond::all()
                     .add(Expr::col(PluginKeyValueIden::PluginName).eq(namespace))
                     .add(Expr::col(PluginKeyValueIden::Key).eq(key)),
             )
-            .build_rusqlite(SqliteQueryBuilder);
-        self.conn().execute(sql.as_str(), &*params.as_params())?;
+            .to_owned();
+        self.ctx.execute_delete(&stmt)?;
         Ok(true)
     }
 }

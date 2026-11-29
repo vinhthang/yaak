@@ -1,5 +1,6 @@
 mod cli;
 mod commands;
+mod config;
 mod context;
 mod plugin_events;
 mod ui;
@@ -27,7 +28,7 @@ fn help_footer() -> String {
 #[tokio::main]
 async fn main() {
     let matches = Cli::command().after_help(help_footer()).get_matches();
-    let Cli { data_dir, environment, cookie_jar, verbose, log, command } =
+    let Cli { data_dir, config, database_url, environment, cookie_jar, verbose, log, command } =
         match Cli::from_arg_matches(&matches) {
             Ok(cli) => cli,
             Err(error) => error.exit(),
@@ -51,16 +52,25 @@ async fn main() {
 
     version_check::maybe_check_for_updates().await;
 
+    let make_context = || {
+        CliContext::new_with_options(
+            data_dir.clone(),
+            app_id,
+            config.as_deref(),
+            database_url.as_deref(),
+        )
+    };
+
     let exit_code = match command {
         Commands::Agent(args) => commands::agent::run(args),
         Commands::Response(args) => {
-            let context = CliContext::new(data_dir.clone(), app_id);
+            let context = make_context();
             let exit_code = commands::response::run(&context, args);
             context.shutdown().await;
             exit_code
         }
         Commands::TemplateFunction(args) => {
-            let mut context = CliContext::new(data_dir.clone(), app_id);
+            let mut context = make_context();
             context.init_plugins(CliExecutionContext::default()).await;
             let exit_code = commands::template_function::run(&context, args).await;
             context.shutdown().await;
@@ -68,7 +78,7 @@ async fn main() {
         }
         Commands::Auth(args) => commands::auth::run(args).await,
         Commands::Import(args) => {
-            let mut context = CliContext::new(data_dir.clone(), app_id);
+            let mut context = make_context();
             let execution_context = CliExecutionContext {
                 workspace_id: args.workspace_id.clone(),
                 ..CliExecutionContext::default()
@@ -79,7 +89,7 @@ async fn main() {
             exit_code
         }
         Commands::Export(args) => {
-            let context = CliContext::new(data_dir.clone(), app_id);
+            let context = make_context();
             let exit_code = commands::import_export::run_export(&context, args);
             context.shutdown().await;
             exit_code
@@ -91,7 +101,7 @@ async fn main() {
             PluginCommands::Publish(args) => commands::plugin::run_publish(args).await,
             PluginCommands::Metadata(args) => commands::plugin::run_metadata(args).await,
             PluginCommands::Install(install_args) => {
-                let mut context = CliContext::new(data_dir.clone(), app_id);
+                let mut context = make_context();
                 context.init_plugins(CliExecutionContext::default()).await;
                 let exit_code = commands::plugin::run_install(&context, install_args).await;
                 context.shutdown().await;
@@ -103,7 +113,7 @@ async fn main() {
         Commands::Generate(args) => commands::plugin::run_generate(args).await,
         Commands::Publish(args) => commands::plugin::run_publish(args).await,
         Commands::Send(args) => {
-            let mut context = CliContext::new(data_dir.clone(), app_id);
+            let mut context = make_context();
             match resolve_send_execution_context(
                 &context,
                 &args.id,
@@ -130,19 +140,19 @@ async fn main() {
             }
         }
         Commands::CookieJar(args) => {
-            let context = CliContext::new(data_dir.clone(), app_id);
+            let context = make_context();
             let exit_code = commands::cookie_jar::run(&context, args);
             context.shutdown().await;
             exit_code
         }
         Commands::Workspace(args) => {
-            let context = CliContext::new(data_dir.clone(), app_id);
+            let context = make_context();
             let exit_code = commands::workspace::run(&context, args);
             context.shutdown().await;
             exit_code
         }
         Commands::Request(args) => {
-            let mut context = CliContext::new(data_dir.clone(), app_id);
+            let mut context = make_context();
             let execution_context_result = match &args.command {
                 RequestCommands::Send { request_id } => resolve_request_execution_context(
                     &context,
@@ -179,13 +189,13 @@ async fn main() {
             }
         }
         Commands::Folder(args) => {
-            let context = CliContext::new(data_dir.clone(), app_id);
+            let context = make_context();
             let exit_code = commands::folder::run(&context, args);
             context.shutdown().await;
             exit_code
         }
         Commands::Mcp(args) => {
-            let mut context = CliContext::new(data_dir.clone(), app_id);
+            let mut context = make_context();
             context
                 .init_plugins(CliExecutionContext {
                     environment_id: environment.clone(),
@@ -200,8 +210,14 @@ async fn main() {
             exit_code
         }
         Commands::Environment(args) => {
-            let context = CliContext::new(data_dir.clone(), app_id);
+            let context = make_context();
             let exit_code = commands::environment::run(&context, args);
+            context.shutdown().await;
+            exit_code
+        }
+        Commands::Db(args) => {
+            let context = make_context();
+            let exit_code = commands::db::run(&context, args);
             context.shutdown().await;
             exit_code
         }

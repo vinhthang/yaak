@@ -156,20 +156,36 @@ impl<'a> WriteDb<'a> {
         let payload_json = serde_json::to_string(payload)?;
         let source_json = serde_json::to_string(&payload.update_source)?;
         let change_json = serde_json::to_string(&payload.change)?;
+        let model_name = payload.model.model();
+        let model_id = payload.model.id();
 
-        self.ctx.conn().resolve().execute(
-            r#"
-                INSERT INTO model_changes (model, model_id, change, update_source, payload)
-                VALUES (?1, ?2, ?3, ?4, ?5)
-            "#,
-            params![
-                payload.model.model(),
-                payload.model.id(),
-                change_json,
-                source_json,
-                payload_json,
-            ],
-        )?;
+        if self.ctx.is_postgres() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.ctx.conn().with_postgres_mut(|pg| {
+                pg.execute(
+                    r#"
+                        INSERT INTO model_changes (model, model_id, change, update_source, payload)
+                        VALUES ($1, $2, $3, $4, $5)
+                    "#,
+                    &[
+                        &model_name,
+                        &model_id,
+                        &change_json,
+                        &source_json,
+                        &payload_json,
+                    ],
+                )?;
+                Ok(())
+            })?;
+        } else {
+            self.ctx.conn().resolve().execute(
+                r#"
+                    INSERT INTO model_changes (model, model_id, change, update_source, payload)
+                    VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+                params![model_name, model_id, change_json, source_json, payload_json],
+            )?;
+        }
 
         Ok(())
     }

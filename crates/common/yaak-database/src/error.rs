@@ -6,6 +6,10 @@ pub enum Error {
     #[error("SQL error: {0}")]
     SqlError(#[from] rusqlite::Error),
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("Postgres error: {0}")]
+    PostgresError(#[from] postgres::Error),
+
     #[error("SQL Pool error: {0}")]
     SqlPoolError(#[from] crate::pool::PoolError),
 

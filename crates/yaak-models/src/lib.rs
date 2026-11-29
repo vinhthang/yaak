@@ -15,6 +15,7 @@ pub mod cookies;
 pub mod error;
 pub mod example;
 pub mod export;
+pub mod format_infer;
 pub mod migrate;
 pub mod models;
 pub mod models_ops;
@@ -22,6 +23,7 @@ pub mod path_placeholders;
 pub mod queries;
 pub mod query_manager;
 pub mod render;
+pub mod url_matcher;
 pub mod util;
 
 /// Per-connection setup, applied by every pool on every connection it opens.
@@ -106,6 +108,32 @@ mod open {
         let manager = SqliteConnectionManager::memory().with_init(|c| init_connection(c));
         // In-memory DB doesn't support multiple connections
         Pool::builder().max_size(1).build(manager).map_err(|e| Error::Database(e.to_string()))
+    }
+
+    pub fn readonly_file_pool(path: impl Into<PathBuf>, max_size: u32) -> Result<SqlitePool> {
+        let path: PathBuf = path.into();
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let manager = SqliteConnectionManager::file(path).with_flags(flags);
+        Pool::builder()
+            .max_size(max_size)
+            .connection_timeout(Duration::from_secs(10))
+            .build(manager)
+            .map_err(|e| Error::Database(e.to_string()))
+    }
+
+    pub fn postgres_pool(config: &PostgresConfig) -> Result<yaak_database::PostgresPool> {
+        let pg_cfg: postgres::Config = config
+            .url
+            .parse()
+            .map_err(|e| Error::Database(format!("Invalid PostgreSQL URL: {e}")))?;
+        let manager = r2d2_postgres::PostgresConnectionManager::new(pg_cfg, postgres::NoTls);
+        let builder = Pool::builder()
+            .max_size(config.max_connections.max(2))
+            .min_idle(Some(config.min_idle.min(config.max_connections.max(2))))
+            .connection_timeout(Duration::from_secs(config.connect_timeout_secs.max(1)));
+        yaak_database::PostgresPool::build(builder, manager)
+            .map_err(|e| Error::Database(format!("Failed to connect PostgreSQL pool: {e}")))
     }
 }
 
@@ -219,6 +247,62 @@ pub fn init_in_memory() -> Result<(QueryManager, BlobManager, mpsc::Receiver<Mod
     bootstrap(&query_manager)?;
 
     Ok((query_manager, blob_manager, rx))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub struct PostgresConfig {
+    pub url: String,
+    pub max_connections: u32,
+    pub min_idle: u32,
+    pub connect_timeout_secs: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PostgresConfig {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self { url: url.into(), max_connections: 16, min_idle: 2, connect_timeout_secs: 10 }
+    }
+}
+
+/// Initialize the database and blob managers backed by PostgreSQL.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn init_postgres(
+    config: &PostgresConfig,
+) -> Result<(QueryManager, BlobManager, mpsc::Receiver<ModelPayload>)> {
+    info!("Initializing PostgreSQL app & blob storage");
+    let pool = open::postgres_pool(config)?;
+    crate::migrate::migrate_postgres_db(&pool)?;
+
+    let (tx, rx) = mpsc::channel();
+    let query_manager = QueryManager::new_postgres(pool.clone(), tx);
+    let blob_manager = BlobManager::new_postgres(pool);
+    bootstrap(&query_manager)?;
+
+    Ok((query_manager, blob_manager, rx))
+}
+
+/// Open an existing SQLite database strictly read-only (no migrations, no WAL creation),
+/// intended for safe inspection and `yaak db migrate-sqlite`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn init_standalone_readonly(
+    db_path: impl AsRef<Path>,
+    blob_path: Option<&Path>,
+) -> Result<(QueryManager, Option<BlobManager>)> {
+    let db_path = db_path.as_ref();
+    let pool = open::readonly_file_pool(db_path, 4)?;
+    let (tx, _rx) = mpsc::channel();
+    let qm = QueryManager::new(pool.clone(), pool, tx);
+
+    let bm = match blob_path {
+        Some(p) if p.exists() => {
+            let b_pool = open::readonly_file_pool(p, 2)?;
+            Some(BlobManager::new(b_pool.clone(), b_pool))
+        }
+        _ => None,
+    };
+
+    Ok((qm, bm))
 }
 
 /// The rows every client assumes exist. Workspaces are not among them: a fresh

@@ -26,11 +26,183 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
+    use postgres::types::ToSql;
+    use postgres::{NoTls, Row};
+    use r2d2_postgres::PostgresConnectionManager;
     use r2d2_sqlite::SqliteConnectionManager;
+    use std::fmt;
+    use std::sync::Arc;
 
     pub type SqlitePool = r2d2::Pool<SqliteConnectionManager>;
     pub type SqliteConn = r2d2::PooledConnection<SqliteConnectionManager>;
     pub type PoolError = r2d2::Error;
+
+    /// Run a closure off any active Tokio runtime thread so synchronous `postgres` / `r2d2_postgres`
+    /// calls and destructors never panic with `Cannot start a runtime from within a runtime`.
+    pub fn run_off_tokio<'env, F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R + Send + 'env,
+        R: Send + 'env,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| match s.spawn(f).join() {
+                Ok(val) => val,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+        } else {
+            f()
+        }
+    }
+
+    #[derive(Debug)]
+    struct PostgresPoolHolder(Option<r2d2::Pool<PostgresConnectionManager<NoTls>>>);
+
+    impl Drop for PostgresPoolHolder {
+        fn drop(&mut self) {
+            let Some(pool) = self.0.take() else {
+                return;
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::spawn(move || drop(pool)).join();
+            } else {
+                drop(pool);
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct PostgresPool(Arc<PostgresPoolHolder>);
+
+    impl PostgresPool {
+        pub fn build(
+            builder: r2d2::Builder<PostgresConnectionManager<NoTls>>,
+            manager: PostgresConnectionManager<NoTls>,
+        ) -> std::result::Result<Self, PoolError> {
+            let pool = run_off_tokio(move || builder.build(manager))?;
+            Ok(Self(Arc::new(PostgresPoolHolder(Some(pool)))))
+        }
+
+        pub fn get(&self) -> std::result::Result<PostgresConn, PoolError> {
+            let pool = self.0.0.as_ref().expect("PostgresPool already dropped");
+            let conn = run_off_tokio(|| pool.get())?;
+            Ok(PostgresConn(Some(conn)))
+        }
+    }
+
+    pub struct PostgresConn(Option<r2d2::PooledConnection<PostgresConnectionManager<NoTls>>>);
+
+    impl fmt::Debug for PostgresConn {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PostgresConn").finish_non_exhaustive()
+        }
+    }
+
+    impl Drop for PostgresConn {
+        fn drop(&mut self) {
+            let Some(conn) = self.0.take() else {
+                return;
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::spawn(move || drop(conn)).join();
+            } else {
+                drop(conn);
+            }
+        }
+    }
+
+    impl PostgresConn {
+        pub fn query(
+            &mut self,
+            sql: &str,
+            params: &[&(dyn ToSql + Sync)],
+        ) -> std::result::Result<Vec<Row>, postgres::Error> {
+            let conn = self.0.as_mut().expect("PostgresConn already dropped");
+            run_off_tokio(|| conn.query(sql, params))
+        }
+
+        pub fn execute(
+            &mut self,
+            sql: &str,
+            params: &[&(dyn ToSql + Sync)],
+        ) -> std::result::Result<u64, postgres::Error> {
+            let conn = self.0.as_mut().expect("PostgresConn already dropped");
+            run_off_tokio(|| conn.execute(sql, params))
+        }
+
+        pub fn batch_execute(&mut self, sql: &str) -> std::result::Result<(), postgres::Error> {
+            let conn = self.0.as_mut().expect("PostgresConn already dropped");
+            run_off_tokio(|| conn.batch_execute(sql))
+        }
+
+        pub fn transaction(
+            &mut self,
+        ) -> std::result::Result<PostgresTransaction<'_>, postgres::Error> {
+            let conn = self.0.as_mut().expect("PostgresConn already dropped");
+            let tx = run_off_tokio(|| conn.transaction())?;
+            Ok(PostgresTransaction(Some(tx)))
+        }
+    }
+
+    pub struct PostgresTransaction<'conn>(Option<postgres::Transaction<'conn>>);
+
+    impl Drop for PostgresTransaction<'_> {
+        fn drop(&mut self) {
+            let Some(tx) = self.0.take() else {
+                return;
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                std::thread::scope(|s| {
+                    let _ = s.spawn(move || drop(tx)).join();
+                });
+            } else {
+                drop(tx);
+            }
+        }
+    }
+
+    impl<'conn> PostgresTransaction<'conn> {
+        pub fn query(
+            &mut self,
+            sql: &str,
+            params: &[&(dyn ToSql + Sync)],
+        ) -> std::result::Result<Vec<Row>, postgres::Error> {
+            let tx = self.0.as_mut().expect("PostgresTransaction already consumed");
+            run_off_tokio(|| tx.query(sql, params))
+        }
+
+        pub fn query_opt(
+            &mut self,
+            sql: &str,
+            params: &[&(dyn ToSql + Sync)],
+        ) -> std::result::Result<Option<Row>, postgres::Error> {
+            let tx = self.0.as_mut().expect("PostgresTransaction already consumed");
+            run_off_tokio(|| tx.query_opt(sql, params))
+        }
+
+        pub fn execute(
+            &mut self,
+            sql: &str,
+            params: &[&(dyn ToSql + Sync)],
+        ) -> std::result::Result<u64, postgres::Error> {
+            let tx = self.0.as_mut().expect("PostgresTransaction already consumed");
+            run_off_tokio(|| tx.execute(sql, params))
+        }
+
+        pub fn batch_execute(&mut self, sql: &str) -> std::result::Result<(), postgres::Error> {
+            let tx = self.0.as_mut().expect("PostgresTransaction already consumed");
+            run_off_tokio(|| tx.batch_execute(sql))
+        }
+
+        pub fn commit(mut self) -> std::result::Result<(), postgres::Error> {
+            let tx = self.0.take().expect("PostgresTransaction already consumed");
+            run_off_tokio(move || tx.commit())
+        }
+
+        pub fn rollback(mut self) -> std::result::Result<(), postgres::Error> {
+            let tx = self.0.take().expect("PostgresTransaction already consumed");
+            run_off_tokio(move || tx.rollback())
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
